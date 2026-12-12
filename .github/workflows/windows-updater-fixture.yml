@@ -1,0 +1,33 @@
+name: Windows updater v2 isolated acceptance
+on:
+  push:
+    branches: [ci/windows-updater-v2-05612cf]
+
+permissions:
+  contents: read
+
+jobs:
+  native-upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - run: npm ci
+      - name: Build and sign isolated NSIS fixtures
+        shell: pwsh
+        run: ./tests/release/windows-fixture-build.ps1
+      - name: Verify native install, background download and installer restart
+        shell: powershell
+        run: |
+          $script = [IO.File]::ReadAllText((Resolve-Path './tests/release/windows-fixture-verify.ps1').Path)
+          & ([ScriptBlock]::Create($script))
