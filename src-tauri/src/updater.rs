@@ -1,4 +1,7 @@
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -7,10 +10,12 @@ use tauri_plugin_updater::{Config, Update, UpdaterExt};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const STATUS_EVENT: &str = "app-update-status";
 
 #[derive(Default)]
 pub(crate) struct PendingUpdate {
+    check: tauri::async_runtime::Mutex<()>,
     operation: tauri::async_runtime::Mutex<UpdateState>,
     status: Mutex<StatusSnapshot>,
 }
@@ -30,6 +35,7 @@ struct CachedUpdate {
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct StatusSnapshot {
     revision: u64,
+    current_version: String,
     #[serde(flatten)]
     status: UpdateStatus,
 }
@@ -43,6 +49,13 @@ enum UpdateStatus {
     Current,
     Downloading {
         version: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        cached: Option<InstallableUpdate>,
+    },
+    Verifying {
+        version: String,
+        cached: Option<InstallableUpdate>,
     },
     Ready {
         version: String,
@@ -56,19 +69,47 @@ enum UpdateStatus {
     },
 }
 
+#[derive(Clone, Serialize)]
+struct InstallableUpdate {
+    version: String,
+    notes: Option<String>,
+}
+
 impl PendingUpdate {
     fn publish(&self, app: &AppHandle, status: UpdateStatus) {
+        self.record(app, status, true);
+    }
+
+    fn record(&self, app: &AppHandle, status: UpdateStatus, emit: bool) {
         let snapshot = {
             let mut snapshot = self.status.lock().unwrap();
+            if matches!(
+                status,
+                UpdateStatus::Downloading { .. } | UpdateStatus::Verifying { .. }
+            ) && matches!(
+                snapshot.status,
+                UpdateStatus::Installing | UpdateStatus::Installed
+            ) {
+                return;
+            }
             snapshot.revision += 1;
             snapshot.status = status;
-            snapshot.clone()
+            emit.then(|| snapshot.clone())
         };
-        let _ = app.emit_to("main", STATUS_EVENT, snapshot);
+        if let Some(snapshot) = snapshot {
+            let _ = app.emit_to("main", STATUS_EVENT, snapshot);
+        }
     }
 }
 
 impl CachedUpdate {
+    fn installable(&self) -> InstallableUpdate {
+        InstallableUpdate {
+            version: self.update.version.clone(),
+            notes: self.update.body.clone(),
+        }
+    }
+
     fn ready(&self, error: Option<String>) -> UpdateStatus {
         UpdateStatus::Ready {
             version: self.update.version.clone(),
@@ -85,6 +126,11 @@ fn is_loopback_fixture(url: &tauri::Url) -> bool {
 }
 
 pub(crate) fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
+    app.state::<PendingUpdate>()
+        .status
+        .lock()
+        .unwrap()
+        .current_version = app.package_info().version.to_string();
     let Some(raw) = app.config().plugins.0.get("updater") else {
         return Ok(());
     };
@@ -136,18 +182,39 @@ pub(crate) async fn check_app_update(app: AppHandle) {
         return;
     };
     let pending = app.state::<PendingUpdate>();
-    let Ok(mut state) = pending.operation.try_lock() else {
+    let Ok(_check) = pending.check.try_lock() else {
         return;
     };
+    let (cached_version, installable) = {
+        let Ok(state) = pending.operation.try_lock() else {
+            return;
+        };
+        if state.installed {
+            return;
+        }
+        if let Some(cached) = &state.cached {
+            (Some(cached.version.clone()), Some(cached.installable()))
+        } else {
+            pending.publish(&app, UpdateStatus::Checking);
+            (None, None)
+        }
+    };
+    let result =
+        check_and_download(&app, &pending, cached_version, installable, mode.fixture).await;
+    let mut state = pending.operation.lock().await;
     if state.installed {
         return;
     }
-
-    if state.cached.is_none() {
-        pending.publish(&app, UpdateStatus::Checking);
-    }
-    let status = match check_and_download(&app, &pending, &mut state, mode.fixture).await {
-        Ok(status) => status,
+    let status = match result {
+        Ok(Some(cached)) => {
+            let status = cached.ready(None);
+            state.cached = Some(cached);
+            status
+        }
+        Ok(None) => state
+            .cached
+            .as_ref()
+            .map_or(UpdateStatus::Current, |cached| cached.ready(None)),
         Err(message) => match &state.cached {
             Some(cached) => cached.ready(Some(message)),
             None => UpdateStatus::Error { message },
@@ -159,9 +226,10 @@ pub(crate) async fn check_app_update(app: AppHandle) {
 async fn check_and_download(
     app: &AppHandle,
     pending: &PendingUpdate,
-    state: &mut UpdateState,
+    cached_version: Option<Version>,
+    installable: Option<InstallableUpdate>,
     fixture: bool,
-) -> Result<UpdateStatus, String> {
+) -> Result<Option<CachedUpdate>, String> {
     let updater = app
         .updater_builder()
         .configure_client(move |client| {
@@ -176,17 +244,12 @@ async fn check_and_download(
         .build()
         .map_err(|error| error.to_string())?;
     let Some(update) = updater.check().await.map_err(|error| error.to_string())? else {
-        return Ok(state
-            .cached
-            .as_ref()
-            .map_or(UpdateStatus::Current, |cached| cached.ready(None)));
+        return Ok(None);
     };
 
     let version = Version::parse(&update.version).map_err(|error| error.to_string())?;
-    if let Some(cached) = &state.cached {
-        if !version.cmp_precedence(&cached.version).is_gt() {
-            return Ok(cached.ready(None));
-        }
+    if cached_version.is_some_and(|cached| !version.cmp_precedence(&cached).is_gt()) {
+        return Ok(None);
     }
     let url = &update.download_url;
     if (fixture && !is_loopback_fixture(url))
@@ -196,26 +259,52 @@ async fn check_and_download(
     {
         return Err("更新包下载地址不符合当前更新源配置".into());
     }
-    if state.cached.is_none() {
-        pending.publish(
-            app,
-            UpdateStatus::Downloading {
-                version: update.version.clone(),
-            },
-        );
-    }
+    let downloading = |downloaded_bytes, total_bytes| UpdateStatus::Downloading {
+        version: update.version.clone(),
+        downloaded_bytes,
+        total_bytes,
+        cached: installable.clone(),
+    };
+    pending.publish(app, downloading(0, None));
+    let mut downloaded = 0u64;
+    let mut last_emit = None;
     let bytes = update
-        .download(|_, _| {}, || {})
+        .download(
+            |chunk_size, total| {
+                downloaded = downloaded.saturating_add(chunk_size as u64);
+                let now = Instant::now();
+                let emit =
+                    last_emit.is_none_or(|last| now.duration_since(last) >= PROGRESS_INTERVAL);
+                if emit {
+                    last_emit = Some(now);
+                }
+                pending.record(
+                    app,
+                    downloading(
+                        downloaded,
+                        total.filter(|&size| size != 0 && size >= downloaded),
+                    ),
+                    emit,
+                );
+            },
+            // The pinned plugin calls this after EOF and before verifying the signature.
+            || {
+                pending.publish(
+                    app,
+                    UpdateStatus::Verifying {
+                        version: update.version.clone(),
+                        cached: installable.clone(),
+                    },
+                )
+            },
+        )
         .await
         .map_err(|error| error.to_string())?;
-    let cached = CachedUpdate {
+    Ok(Some(CachedUpdate {
         version,
         update,
         bytes,
-    };
-    let status = cached.ready(None);
-    state.cached = Some(cached);
-    Ok(status)
+    }))
 }
 
 #[tauri::command]
