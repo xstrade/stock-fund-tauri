@@ -13,7 +13,7 @@ if not signature or valid[:2] != b"MZ":
 
 class Feed(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        mode = (root / "mode.txt").read_text(encoding="utf-8-sig").strip()
+        mode = next(name for name in ("good", "bad", "initial") if (root / f"mode-{name}").exists())
         if self.path == "/latest.json":
             if mode == "initial":
                 self.respond(204)

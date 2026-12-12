@@ -12,7 +12,6 @@ public static class FixtureWindow {
 $root = Join-Path $env:RUNNER_TEMP 'updater-fixture'
 $installDir = Join-Path $root 'install'
 $appPath = Join-Path $installDir 'stock-fund-tauri.exe'
-$modePath = Join-Path $root 'mode.txt'
 $logPath = Join-Path $root 'requests.ndjson'
 $windowHandle = [IntPtr]::Zero
 
@@ -77,12 +76,7 @@ function Read-Requests {
 }
 
 function Set-FeedMode([string]$Mode) {
-    [IO.File]::WriteAllText("$modePath.next", $Mode)
-    if (Test-Path $modePath) {
-        [IO.File]::Replace("$modePath.next", $modePath, $null)
-    } else {
-        [IO.File]::Move("$modePath.next", $modePath)
-    }
+    [IO.File]::WriteAllText((Join-Path $root "mode-$Mode"), '')
 }
 
 function Assert-OldVersion {
@@ -111,7 +105,11 @@ $server = Start-Process -FilePath (Get-Command python.exe).Source -ArgumentList 
 try {
     $null = Wait-For 'loopback feed ready' { Test-Path (Join-Path $root 'feed-ready.txt') }
     $original = Start-Process -FilePath $appPath -PassThru
-    $windowHandle = Wait-For 'initial native window' { $original.Refresh(); $original.MainWindowHandle }
+    $windowHandle = Wait-For 'initial native window' {
+        $original.Refresh()
+        $handle = $original.MainWindowHandle
+        if ($handle -ne [IntPtr]::Zero) { $handle }
+    }
     $null = Wait-For 'startup manifest request' { Read-Requests | Where-Object { $_.path -eq '/latest.json' -and $_.code -eq 204 } }
     Press '设置'
     Check-Pinned $true
@@ -122,7 +120,7 @@ try {
 
     Set-FeedMode 'bad'
     $null = Wait-For 'bad-signature package served' { Read-Requests | Where-Object path -eq '/bad.exe' }
-    $null = Wait-For 'signature failure in native WebView accessibility tree' {
+    $signatureFailure = Wait-For 'signature failure in native WebView accessibility tree' {
         $window = [System.Windows.Automation.AutomationElement]::FromHandle($windowHandle)
         $controls = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
         foreach ($item in $controls) {
@@ -133,7 +131,7 @@ try {
         throw 'Bad signed body must not expose installation'
     }
     Assert-OldVersion
-    Write-Host 'Corrupted body did not pass signature verification and no Install button was present.'
+    Write-Host "Corrupted body rejected ($signatureFailure); no Install button was present."
 
     if (!$original.CloseMainWindow()) { throw 'Could not send native WM_CLOSE to old app' }
     $null = Wait-For 'window hidden by CloseRequested handler' { ![FixtureWindow]::IsWindowVisible($windowHandle) }
@@ -158,7 +156,7 @@ try {
     $null = Wait-For 'installer took over and old PID exited' { $original.HasExited } 120
     $updated = Wait-For 'installer relaunched new PID with new disk version' {
         Get-Process -Name stock-fund-tauri -ErrorAction SilentlyContinue | Where-Object {
-            $_.Id -ne $original.Id -and $_.Path -eq $appPath -and $_.MainWindowHandle -ne 0 -and (Get-Version) -eq '0.1.3'
+            $_.Id -ne $original.Id -and $_.Path -eq $appPath -and $_.MainWindowHandle -ne [IntPtr]::Zero -and (Get-Version) -eq '0.1.3'
         } | Select-Object -First 1
     } 180
     $windowHandle = $updated.MainWindowHandle
