@@ -5,7 +5,14 @@ using System;
 using System.Runtime.InteropServices;
 public static class FixtureWindow {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr handle);
-    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr handle, int command);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+
+    public static void PressWatchlistShortcut() {
+        keybd_event(0x12, 0, 0, UIntPtr.Zero);
+        keybd_event(0x5a, 0, 0, UIntPtr.Zero);
+        keybd_event(0x5a, 0, 2, UIntPtr.Zero);
+        keybd_event(0x12, 0, 2, UIntPtr.Zero);
+    }
 }
 '@
 
@@ -134,11 +141,8 @@ try {
     Assert-OldVersion
     Write-Host "Corrupted body rejected ($signatureFailure); no Install button was present."
 
-    if (!$original.CloseMainWindow()) { throw 'Could not send native WM_CLOSE to old app' }
-    $null = Wait-For 'window hidden by CloseRequested handler' { ![FixtureWindow]::IsWindowVisible($windowHandle) }
-    Assert-OldVersion
     Set-FeedMode 'good'
-    if (![FixtureWindow]::ShowWindowAsync($windowHandle, 5)) { throw 'Could not restore the native window for progress checks' }
+    Write-Host "Waiting for native progress with HWND $windowHandle visible."
     $previous = -1
     for ($i = 0; $i -lt 2; $i++) {
         $next = Wait-For 'advancing determinate progress with bytes' {
@@ -157,7 +161,13 @@ try {
         if (Find-Control '安装更新' ([System.Windows.Automation.ControlType]::Button)) { throw 'Install is available during transfer' }
         Assert-OldVersion
     }
-    if (!$original.CloseMainWindow()) { throw 'Could not hide window during the transfer' }
+    if (!$original.CloseMainWindow()) { throw 'Could not send native WM_CLOSE during the transfer' }
+    $null = Wait-For 'window hidden by CloseRequested while transfer is in progress' {
+        if (Read-Requests | Where-Object path -eq '/good.exe') { throw 'Transfer completed before native hide was confirmed' }
+        ![FixtureWindow]::IsWindowVisible($windowHandle)
+    } 5
+    Assert-OldVersion
+    Write-Host "Native WM_CLOSE hid HWND $windowHandle before the transfer completed."
     $download = Wait-For 'valid package served while window is hidden' { Read-Requests | Where-Object path -eq '/good.exe' | Select-Object -First 1 }
     if ($download.code -ne 200 -or $download.bytes -ne (Get-Item (Join-Path $root '0.1.4.exe')).Length) {
         throw 'Valid installer transfer did not complete'
@@ -169,9 +179,13 @@ try {
     if (@(Read-Requests | Where-Object path -eq '/good.exe').Count -ne 1) { throw 'Expected one valid package download before user confirmation' }
     Assert-OldVersion
     Write-Host "Hidden: one complete $($download.bytes)-byte transfer and two later polls, PID $($original.Id), disk $(Get-Version)."
-    if (![FixtureWindow]::ShowWindowAsync($windowHandle, 5)) { throw 'Could not restore the same native window' }
-    $null = Wait-For 'old window restored' { [FixtureWindow]::IsWindowVisible($windowHandle) }
+    [FixtureWindow]::PressWatchlistShortcut()
+    $null = Wait-For 'same native window restored by product Alt+Z shortcut' {
+        [FixtureWindow]::IsWindowVisible($windowHandle)
+    } 10
     $null = Wait-For 'native confirmed download-complete label' { Find-Control '版本 0.1.4 已通过验签，可安装' }
+    Press '设置'
+    $null = Wait-For 'still running 0.1.3 immediately before installation' { Find-Control '当前版本 0.1.3' }
     Assert-OldVersion
     Press '安装更新'
     $null = Wait-For 'installer took over and old PID exited' { $original.HasExited } 120
@@ -186,6 +200,19 @@ try {
     Check-Pinned $false
     if (@(Read-Requests | Where-Object path -eq '/good.exe').Count -ne 1) { throw 'Install/relaunch repeated the download' }
     Write-Host "PASS: installer relaunched PID $($updated.Id), replacing $($original.Id); disk $(Get-Version), window pin retained, one valid package request."
+} catch {
+    Write-Host ('Native diagnostics: HWND={0}, visible={1}, original PID={2}, disk={3}' -f
+        $windowHandle, [FixtureWindow]::IsWindowVisible($windowHandle), $original.Id, (Get-Version))
+    if ($windowHandle -ne [IntPtr]::Zero -and [FixtureWindow]::IsWindowVisible($windowHandle)) {
+        try {
+            $diagnosticWindow = [System.Windows.Automation.AutomationElement]::FromHandle($windowHandle)
+            $diagnosticWindow.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) |
+                ForEach-Object { $_.Current.Name } | Where-Object { $_ } | Select-Object -First 60 | Write-Host
+        } catch {
+            Write-Host "Could not read UI Automation diagnostics: $_"
+        }
+    }
+    throw
 } finally {
     Write-Host 'Loopback requests:'
     Read-Requests | ConvertTo-Json -Compress | Write-Host
