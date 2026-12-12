@@ -63,8 +63,9 @@ test('后台下载状态可回读，安装和重启需要用户操作', async ({
   await expect(panel.getByText('更新包验签失败')).toBeVisible()
   await page.evaluate(() => {
     const fixture = window as unknown as { publishUpdate: (payload: unknown) => void }
-    fixture.publishUpdate({ revision: 6, status: 'ready', version: '0.1.4' })
+    fixture.publishUpdate({ revision: 6, status: 'ready', version: '0.1.4', error: '更高版本验签失败' })
   })
+  await expect(panel.getByText('更高版本验签失败')).toBeVisible()
   await install.click()
   await expect.poll(() => commands.at(-1)).toEqual({
     command: 'install_app_update', args: { version: '0.1.4' },

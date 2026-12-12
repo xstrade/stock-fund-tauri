@@ -1,10 +1,12 @@
-use std::{collections::HashSet, sync::Mutex, time::Duration};
+use std::{sync::Mutex, time::Duration};
 
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use tauri::{App, AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Config, Update, UpdaterExt};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 const STATUS_EVENT: &str = "app-update-status";
 
 #[derive(Default)]
@@ -16,11 +18,11 @@ pub(crate) struct PendingUpdate {
 #[derive(Default)]
 struct UpdateState {
     cached: Option<CachedUpdate>,
-    downloaded_versions: HashSet<String>,
     installed: bool,
 }
 
 struct CachedUpdate {
+    version: Version,
     update: Update,
     bytes: Vec<u8>,
 }
@@ -141,7 +143,9 @@ pub(crate) async fn check_app_update(app: AppHandle) {
         return;
     }
 
-    pending.publish(&app, UpdateStatus::Checking);
+    if state.cached.is_none() {
+        pending.publish(&app, UpdateStatus::Checking);
+    }
     let status = match check_and_download(&app, &pending, &mut state, mode.fixture).await {
         Ok(status) => status,
         Err(message) => match &state.cached {
@@ -160,9 +164,9 @@ async fn check_and_download(
 ) -> Result<UpdateStatus, String> {
     let updater = app
         .updater_builder()
-        .timeout(Duration::from_secs(90))
         .configure_client(move |client| {
-            let client = client.https_only(!fixture);
+            // The pinned updater applies this client configuration to both requests.
+            let client = client.timeout(REQUEST_TIMEOUT).https_only(!fixture);
             if fixture {
                 client.redirect(reqwest::redirect::Policy::none())
             } else {
@@ -172,16 +176,18 @@ async fn check_and_download(
         .build()
         .map_err(|error| error.to_string())?;
     let Some(update) = updater.check().await.map_err(|error| error.to_string())? else {
-        state.cached = None;
-        return Ok(UpdateStatus::Current);
+        return Ok(state
+            .cached
+            .as_ref()
+            .map_or(UpdateStatus::Current, |cached| cached.ready(None)));
     };
 
+    let version = Version::parse(&update.version).map_err(|error| error.to_string())?;
     if let Some(cached) = &state.cached {
-        if cached.update.version == update.version && cached.update.signature == update.signature {
+        if !version.cmp_precedence(&cached.version).is_gt() {
             return Ok(cached.ready(None));
         }
     }
-    state.cached = None;
     let url = &update.download_url;
     if (fixture && !is_loopback_fixture(url))
         || (!fixture && url.scheme() != "https")
@@ -190,21 +196,23 @@ async fn check_and_download(
     {
         return Err("更新包下载地址不符合当前更新源配置".into());
     }
-    if state.downloaded_versions.contains(&update.version) {
-        return Err("更新源已变更，请在下次启动后重新检查".into());
+    if state.cached.is_none() {
+        pending.publish(
+            app,
+            UpdateStatus::Downloading {
+                version: update.version.clone(),
+            },
+        );
     }
-    pending.publish(
-        app,
-        UpdateStatus::Downloading {
-            version: update.version.clone(),
-        },
-    );
     let bytes = update
         .download(|_, _| {}, || {})
         .await
         .map_err(|error| error.to_string())?;
-    state.downloaded_versions.insert(update.version.clone());
-    let cached = CachedUpdate { update, bytes };
+    let cached = CachedUpdate {
+        version,
+        update,
+        bytes,
+    };
     let status = cached.ready(None);
     state.cached = Some(cached);
     Ok(status)
