@@ -1,6 +1,6 @@
 # 应用更新
 
-默认安装包无需更新服务。维护者通过构建配置同时提供更新清单地址和公开验签密钥后，客户端才会在启动时检查更新。用户可以在设置里重新检查，有新版本时选择下载并安装。Windows 安装程序接管退出和重启，macOS 安装完成后可点击重新启动。
+默认安装包无需更新服务。带更新源和公开验签密钥的安装包会在启动时检查更新，并在进程运行期间（包括隐藏到托盘时）每小时检查。用户也可以在设置里手动检查。发现新版后自动下载并验签，界面提示版本已下载，由用户点击「安装更新」才安装。下载只在当前进程内保留，退出后需要重新下载。Windows 安装程序接管退出和重启，macOS 安装完成后可点击重新启动。
 
 ## 从 GitHub Releases 分发
 
@@ -44,7 +44,7 @@
 
 1. 运行 `npm run tauri -- signer generate --ci --write-keys /绝对路径/fixture.key`。将生成的公钥写入 Debug 配置覆盖文件，配置唯一 `identifier`、`plugins.updater.requireSignedVersion: true`、`plugins.updater.dangerousInsecureTransportProtocol: true` 及回环端点。调试密钥仅用于本地样本。
 2. 使用同一应用标识和更新配置构建两份 Debug 应用，版本为 `0.1.0` 和 `0.1.1`。在 macOS 选择 `--bundles app` 并将应用复制到临时安装路径。Windows 选择 `--bundles nsis` 并使用隔离的测试安装。
-3. 在 macOS 用 `tar -czf fixture.app.tar.gz -C <新版应用目录> <应用名>.app` 生成更新包。Windows 直接使用新版 NSIS 安装程序。运行 `npm run tauri -- signer sign --private-key-path /绝对路径/fixture.key --app-version 0.1.1 <更新包>`。
+3. 在 macOS 用 `COPYFILE_DISABLE=1 tar -czf fixture.app.tar.gz -C <新版应用目录> <应用名>.app` 生成更新包。Windows 直接使用新版 NSIS 安装程序。运行 `npm run tauri -- signer sign --private-key-path /绝对路径/fixture.key --app-version 0.1.1 <更新包>`。
 4. 在临时目录写入清单，提供 `version`、`notes`、`platforms`。以 `python3 -m http.server 18754 --bind 127.0.0.1 --directory <临时更新目录>` 启动更新源。清单和产物都使用 `http://127.0.0.1:18754/`。
-5. 首先发布测试用的错误签名、篡改产物或把清单版本填为 `0.1.2`，从 `0.1.0` 检查并尝试安装。确认客户端显示错误，重新启动仍为原版本，设置保留。随后恢复原始文件与匹配的签名和版本，点击重新启动，验证能升级到 `0.1.1`，并保留设置。
+5. 首先发布测试用的错误签名、篡改产物或把清单版本填为 `0.1.2`，从 `0.1.0` 启动或手动检查。确认验签错误在设置中可见、没有安装入口，且运行中的版本和安装目录版本仍为 `0.1.0`。恢复原始文件与匹配的签名和版本，确认自动下载后仍为 `0.1.0`。点击「安装更新」，在 macOS 点击「重新启动」，在 Windows 等待安装程序重新启动应用，验证运行版本升级到 `0.1.1` 且保留设置。
 6. 用无更新配置的默认构建重新启动，确认设置页显示更新源未配置，启动时不请求清单。

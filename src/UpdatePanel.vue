@@ -1,52 +1,62 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { isTauri } from '@tauri-apps/api/core'
-import { desktopCommand } from './desktop'
+import { onMounted, onUnmounted, ref } from 'vue'
+import { listen } from '@tauri-apps/api/event'
+import { desktopCommand, isTauri } from './desktop'
 
 defineProps({ visible: Boolean })
 
 const desktop = isTauri()
-type AvailableUpdate = { status: 'available'; version: string; notes: string | null }
-type UpdateResult = AvailableUpdate | { status: 'current' | 'disabled' }
-type UpdatePhase = UpdateResult['status'] | 'idle' | 'checking' | 'installing' | 'installed'
+type UpdateStatus =
+  | { status: 'disabled' | 'checking' | 'current' | 'installing' | 'installed' }
+  | { status: 'downloading'; version: string }
+  | { status: 'ready'; version: string; notes: string | null; error: string | null }
+  | { status: 'error'; message: string }
+type Snapshot = UpdateStatus & { revision: number }
 
-const phase = ref<UpdatePhase>('idle')
-const update = ref<AvailableUpdate | null>(null)
+const update = ref<Snapshot | null>(null)
 const failure = ref('')
 const restarting = ref(false)
+const installing = ref(false)
+let unlisten: (() => void) | undefined
+let disposed = false
+
+function apply(snapshot: Snapshot) {
+  if (update.value && snapshot.revision <= update.value.revision) return
+  failure.value = ''
+  update.value = snapshot
+}
+
+async function refresh() {
+  const snapshot = await desktopCommand<Snapshot>('app_update_status')
+  if (snapshot) apply(snapshot)
+}
 
 async function check() {
-  if (!desktop || ['checking', 'installing', 'installed'].includes(phase.value)) return
-  phase.value = 'checking'
   failure.value = ''
-  update.value = null
   try {
-    const result = await desktopCommand<UpdateResult>('check_app_update')
-    if (!result) throw new Error('未收到更新检查结果')
-    phase.value = result.status
-    if (result.status === 'available') update.value = result
+    await desktopCommand('check_app_update')
+    await refresh()
   } catch (error) {
-    phase.value = 'idle'
     failure.value = String(error)
   }
 }
 
 async function install() {
-  if (phase.value !== 'available' || !update.value) return
-  phase.value = 'installing'
+  if (update.value?.status !== 'ready' || installing.value) return
+  installing.value = true
   failure.value = ''
   try {
     await desktopCommand('install_app_update', { version: update.value.version })
-    phase.value = 'installed'
-    update.value = null
+    await refresh()
   } catch (error) {
-    phase.value = 'available'
     failure.value = String(error)
+  } finally {
+    installing.value = false
   }
 }
 
 async function restart() {
-  if (phase.value !== 'installed' || restarting.value) return
+  if (update.value?.status !== 'installed' || restarting.value) return
   restarting.value = true
   failure.value = ''
   try {
@@ -57,30 +67,55 @@ async function restart() {
   }
 }
 
-onMounted(check)
+onMounted(async () => {
+  if (!desktop) return
+  try {
+    const cleanup = await listen<Snapshot>('app-update-status', ({ payload }) => apply(payload))
+    if (disposed) {
+      cleanup()
+      return
+    }
+    unlisten = cleanup
+    await refresh()
+  } catch (error) {
+    failure.value = String(error)
+  }
+})
+
+onUnmounted(() => {
+  disposed = true
+  unlisten?.()
+})
 </script>
 
 <template>
-  <section v-if="desktop && (visible || update || phase === 'installed')" class="update-panel" aria-label="应用更新">
-    <p v-if="phase === 'disabled'">当前安装包未配置更新源。</p>
-    <p v-else-if="phase === 'checking'" role="status">正在检查更新…</p>
-    <p v-else-if="phase === 'current'" role="status">当前已是最新版本。</p>
-    <template v-else-if="phase === 'installed'">
+  <section
+    v-if="desktop && (visible || ['downloading', 'ready', 'installing', 'installed'].includes(update?.status ?? ''))"
+    class="update-panel"
+    aria-label="应用更新"
+  >
+    <p v-if="update?.status === 'disabled'">当前安装包未配置更新源。</p>
+    <p v-else-if="update?.status === 'checking'" role="status">正在检查更新…</p>
+    <p v-else-if="update?.status === 'current'" role="status">当前已是最新版本。</p>
+    <p v-else-if="update?.status === 'downloading'" role="status">正在下载并验证版本 {{ update.version }}…</p>
+    <p v-else-if="update?.status === 'installing'" role="status">正在安装更新…</p>
+    <template v-else-if="update?.status === 'ready'">
+      <p class="update-title" role="status">版本 {{ update.version }} 已下载</p>
+      <p v-if="visible && update.notes" class="update-notes">{{ update.notes }}</p>
+      <button type="button" class="update-action" :disabled="installing" @click="install">安装更新</button>
+      <p v-if="visible && update.error && !failure" class="update-failure" role="status">{{ update.error }}</p>
+    </template>
+    <template v-else-if="update?.status === 'installed'">
       <p role="status">更新安装完成。</p>
       <button type="button" class="update-action" :disabled="restarting" @click="restart">重新启动</button>
     </template>
-    <template v-if="update">
-      <p class="update-title">发现新版本 {{ update.version }}</p>
-      <p v-if="visible && update.notes" class="update-notes">{{ update.notes }}</p>
-      <button type="button" class="update-action" :disabled="phase === 'installing'" @click="install">
-        {{ phase === 'installing' ? '正在下载并验证签名…' : '下载并安装' }}
-      </button>
-    </template>
+    <p v-else-if="update?.status === 'error' && !failure" class="update-failure" role="status">{{ update.message }}</p>
     <p v-if="failure" class="update-failure" role="alert">{{ failure }}</p>
     <button
-      v-if="visible && ['idle', 'current', 'available'].includes(phase)"
+      v-if="visible && ['current', 'ready', 'error'].includes(update?.status ?? '')"
       type="button"
       class="update-check"
+      :disabled="installing"
       @click="check"
     >检查更新</button>
   </section>
