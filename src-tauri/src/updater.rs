@@ -45,7 +45,9 @@ pub(crate) struct StatusSnapshot {
 enum UpdateStatus {
     #[default]
     Disabled,
-    Checking,
+    Checking {
+        cached: Option<InstallableUpdate>,
+    },
     Current,
     Downloading {
         version: String,
@@ -60,13 +62,33 @@ enum UpdateStatus {
     Ready {
         version: String,
         notes: Option<String>,
-        error: Option<String>,
+        error: Option<UpdateFailure>,
     },
-    Installing,
-    Installed,
+    Installing {
+        version: String,
+    },
+    Installed {
+        version: String,
+    },
     Error {
-        message: String,
+        error: UpdateFailure,
     },
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UpdateFailure {
+    Check,
+    Download,
+    Verify,
+    Install,
+}
+
+impl UpdateFailure {
+    fn log(self, error: impl std::fmt::Display) -> Self {
+        eprintln!("Application update: {error}");
+        self
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -88,7 +110,7 @@ impl PendingUpdate {
                 UpdateStatus::Downloading { .. } | UpdateStatus::Verifying { .. }
             ) && matches!(
                 snapshot.status,
-                UpdateStatus::Installing | UpdateStatus::Installed
+                UpdateStatus::Installing { .. } | UpdateStatus::Installed { .. }
             ) {
                 return;
             }
@@ -110,7 +132,7 @@ impl CachedUpdate {
         }
     }
 
-    fn ready(&self, error: Option<String>) -> UpdateStatus {
+    fn ready(&self, error: Option<UpdateFailure>) -> UpdateStatus {
         UpdateStatus::Ready {
             version: self.update.version.clone(),
             notes: self.update.body.clone(),
@@ -192,12 +214,15 @@ pub(crate) async fn check_app_update(app: AppHandle) {
         if state.installed {
             return;
         }
-        if let Some(cached) = &state.cached {
-            (Some(cached.version.clone()), Some(cached.installable()))
-        } else {
-            pending.publish(&app, UpdateStatus::Checking);
-            (None, None)
-        }
+        let cached_version = state.cached.as_ref().map(|cached| cached.version.clone());
+        let installable = state.cached.as_ref().map(CachedUpdate::installable);
+        pending.publish(
+            &app,
+            UpdateStatus::Checking {
+                cached: installable.clone(),
+            },
+        );
+        (cached_version, installable)
     };
     let result =
         check_and_download(&app, &pending, cached_version, installable, mode.fixture).await;
@@ -215,9 +240,9 @@ pub(crate) async fn check_app_update(app: AppHandle) {
             .cached
             .as_ref()
             .map_or(UpdateStatus::Current, |cached| cached.ready(None)),
-        Err(message) => match &state.cached {
-            Some(cached) => cached.ready(Some(message)),
-            None => UpdateStatus::Error { message },
+        Err(error) => match &state.cached {
+            Some(cached) => cached.ready(Some(error)),
+            None => UpdateStatus::Error { error },
         },
     };
     pending.publish(&app, status);
@@ -229,7 +254,7 @@ async fn check_and_download(
     cached_version: Option<Version>,
     installable: Option<InstallableUpdate>,
     fixture: bool,
-) -> Result<Option<CachedUpdate>, String> {
+) -> Result<Option<CachedUpdate>, UpdateFailure> {
     let updater = app
         .updater_builder()
         .configure_client(move |client| {
@@ -242,12 +267,17 @@ async fn check_and_download(
             }
         })
         .build()
-        .map_err(|error| error.to_string())?;
-    let Some(update) = updater.check().await.map_err(|error| error.to_string())? else {
+        .map_err(|error| UpdateFailure::Check.log(error))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|error| UpdateFailure::Check.log(error))?
+    else {
         return Ok(None);
     };
 
-    let version = Version::parse(&update.version).map_err(|error| error.to_string())?;
+    let version =
+        Version::parse(&update.version).map_err(|error| UpdateFailure::Check.log(error))?;
     if cached_version.is_some_and(|cached| !version.cmp_precedence(&cached).is_gt()) {
         return Ok(None);
     }
@@ -257,7 +287,7 @@ async fn check_and_download(
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return Err("更新包下载地址不符合当前更新源配置".into());
+        return Err(UpdateFailure::Download.log("更新包下载地址不符合当前更新源配置"));
     }
     let downloading = |downloaded_bytes, total_bytes| UpdateStatus::Downloading {
         version: update.version.clone(),
@@ -268,6 +298,7 @@ async fn check_and_download(
     pending.publish(app, downloading(0, None));
     let mut downloaded = 0u64;
     let mut last_emit = None;
+    let mut verifying = false;
     let bytes = update
         .download(
             |chunk_size, total| {
@@ -289,6 +320,7 @@ async fn check_and_download(
             },
             // The pinned plugin calls this after EOF and before verifying the signature.
             || {
+                verifying = true;
                 pending.publish(
                     app,
                     UpdateStatus::Verifying {
@@ -299,7 +331,14 @@ async fn check_and_download(
             },
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            let failure = if verifying {
+                UpdateFailure::Verify
+            } else {
+                UpdateFailure::Download
+            };
+            failure.log(error)
+        })?;
     Ok(Some(CachedUpdate {
         version,
         update,
@@ -320,7 +359,12 @@ pub(crate) async fn install_app_update(app: AppHandle, version: String) -> Resul
         return Err("该版本已不可安装，请重新检查".into());
     }
     let cached = state.cached.take().expect("matching cached update");
-    pending.publish(&app, UpdateStatus::Installing);
+    pending.publish(
+        &app,
+        UpdateStatus::Installing {
+            version: version.clone(),
+        },
+    );
     // Installation can block and may dispatch work to the native main thread.
     let (cached, result) = tauri::async_runtime::spawn_blocking(move || {
         let result = cached
@@ -331,22 +375,18 @@ pub(crate) async fn install_app_update(app: AppHandle, version: String) -> Resul
     })
     .await
     .map_err(|error| {
-        let message = error.to_string();
-        pending.publish(
-            &app,
-            UpdateStatus::Error {
-                message: message.clone(),
-            },
-        );
-        message
+        let error = UpdateFailure::Install.log(error);
+        pending.publish(&app, UpdateStatus::Error { error });
+        "安装更新失败".to_string()
     })?;
     if let Err(message) = result {
-        pending.publish(&app, cached.ready(Some(message.clone())));
+        let error = UpdateFailure::Install.log(message);
+        pending.publish(&app, cached.ready(Some(error)));
         state.cached = Some(cached);
-        return Err(message);
+        return Err("安装更新失败".into());
     }
     state.installed = true;
-    pending.publish(&app, UpdateStatus::Installed);
+    pending.publish(&app, UpdateStatus::Installed { version });
     Ok(())
 }
 
@@ -355,7 +395,7 @@ pub(crate) fn restart_after_update(app: AppHandle) -> Result<(), String> {
     let pending = app.state::<PendingUpdate>();
     if !matches!(
         pending.status.lock().unwrap().status,
-        UpdateStatus::Installed
+        UpdateStatus::Installed { .. }
     ) {
         return Err("尚未完成更新安装".into());
     }
