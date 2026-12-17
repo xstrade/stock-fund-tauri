@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  buildRequired, checkAssets, checkExistingFeed, checkSignedVersion, checkUnchangedAssets, compareVersions, releasePlan,
+  buildRequired, checkAssets, checkExistingFeed, checkSignedVersion, checkUnchangedAssets,
+  compareVersions, isEmptyManifestUpload, releasePlan,
 } from '../../scripts/desktop-release.mjs'
 
 const latest = { tag_name: 'v0.1.3', draft: false, prerelease: false }
@@ -48,6 +49,15 @@ test('the authenticated comment must bind an exact and unambiguous version', () 
 test('a draft with a feed preserves the build outputs on a retry or promotion', () => {
   assert.equal(buildRequired([{ name: 'stock-fund-windows-x64.exe' }]), true)
   assert.equal(buildRequired([{ name: 'latest.json', state: 'uploaded' }]), false)
+})
+
+test('an empty upload placeholder can be retried without rebuilding installers', () => {
+  const starter = { name: 'latest.json', state: 'starter', size: 0 }
+  assert.equal(buildRequired([starter]), false)
+  assert.equal(isEmptyManifestUpload(starter), true)
+  assert.equal(isEmptyManifestUpload({ ...starter, state: 'uploaded' }), false)
+  assert.equal(isEmptyManifestUpload({ ...starter, size: 100 }), false)
+  assert.equal(isEmptyManifestUpload({ ...starter, name: 'stock-fund-windows-x64.exe' }), false)
 })
 
 test('an installer swapped after verification prevents publishing', () => {

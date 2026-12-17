@@ -60,6 +60,10 @@ export function buildRequired(assets) {
   return !assets.some(asset => asset.name === 'latest.json')
 }
 
+export function isEmptyManifestUpload(asset) {
+  return asset?.name === 'latest.json' && asset.state === 'starter' && asset.size === 0
+}
+
 export function checkUnchangedAssets(before, after) {
   for (const asset of Object.values(before)) {
     const current = after[asset.name]
@@ -192,13 +196,23 @@ function finalize(repo, sha) {
     verifyDraft(api([endpoint]), tag, sha)
     const existing = allAssets.find(asset => asset.name === 'latest.json')
     let verifiedManifestPath = manifestPath
-    if (existing) {
+    if (existing && !isEmptyManifestUpload(existing)) {
       const uploaded = join(work, 'uploaded.json')
       download(repo, existing, uploaded)
       const previous = JSON.parse(readFileSync(uploaded, 'utf8'))
       checkExistingFeed(previous, manifest, assets)
       verifiedManifestPath = uploaded
     } else {
+      if (existing) {
+        // GitHub can leave an empty starter after an upstream upload failure.
+        const assetEndpoint = repo + '/releases/assets/' + existing.id
+        const current = api([assetEndpoint])
+        if (current.id !== existing.id || !isEmptyManifestUpload(current)) {
+          throw new Error('Update feed changed before retrying upload')
+        }
+        verifyDraft(api([endpoint]), tag, sha)
+        execFileSync('gh', ['api', '--method', 'DELETE', assetEndpoint], { stdio: 'inherit' })
+      }
       execFileSync('gh', ['release', 'upload', tag, manifestPath, '--repo', process.env.GITHUB_REPOSITORY], { stdio: 'inherit' })
     }
     const finalAssets = list(endpoint + '/assets?per_page=100')
