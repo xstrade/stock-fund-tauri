@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { checkAssets, checkSignedVersion, compareVersions, releasePlan } from '../../scripts/desktop-release.mjs'
+import {
+  buildRequired, checkAssets, checkExistingFeed, checkSignedVersion, checkUnchangedAssets, compareVersions, releasePlan,
+} from '../../scripts/desktop-release.mjs'
 
 const latest = { tag_name: 'v0.1.3', draft: false, prerelease: false }
 const sha = 'candidate'
@@ -41,4 +43,32 @@ test('the authenticated comment must bind an exact and unambiguous version', () 
   assert.throws(() => checkSignedVersion(envelope(valid), '0.1.40'), /version/)
   assert.throws(() => checkSignedVersion(envelope(valid + '\tversion:0.1.4'), '0.1.4'), /version/)
   assert.throws(() => checkSignedVersion(envelope('trusted comment: timestamp:1'), '0.1.4'), /version/)
+})
+
+test('a draft with a feed preserves the build outputs on a retry or promotion', () => {
+  assert.equal(buildRequired([{ name: 'stock-fund-windows-x64.exe' }]), true)
+  assert.equal(buildRequired([{ name: 'latest.json', state: 'uploaded' }]), false)
+})
+
+test('an installer swapped after verification prevents publishing', () => {
+  const name = 'stock-fund-windows-x64.exe'
+  const verified = { [name]: { id: 1, name, size: 10, digest: 'original' } }
+  checkUnchangedAssets(verified, verified)
+  assert.throws(() => checkUnchangedAssets(verified, {
+    [name]: { ...verified[name], id: 2 },
+  }), /changed during verification/)
+  assert.throws(() => checkUnchangedAssets(verified, {
+    [name]: { ...verified[name], digest: 'different' },
+  }), /changed during verification/)
+})
+
+test('a previous feed may use the API URL of the exact verified asset', () => {
+  const name = 'stock-fund-windows-x64.exe'
+  const asset = { url: 'https://api.example.test/releases/assets/1' }
+  const verified = { url: 'https://example.test/download/file.exe', signature: 'verified' }
+  const manifest = { version: '0.1.4', platforms: { 'windows-x86_64': verified } }
+  const feed = entry => ({ ...manifest, platforms: { 'windows-x86_64': entry } })
+  checkExistingFeed(feed({ ...verified, url: asset.url }), manifest, { [name]: asset })
+  assert.throws(() => checkExistingFeed(feed({ ...verified, url: asset.url + '0' }), manifest, { [name]: asset }), /differs/)
+  assert.throws(() => checkExistingFeed(feed({ ...verified, signature: 'other' }), manifest, { [name]: asset }), /differs/)
 })

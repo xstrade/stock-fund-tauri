@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { appendFileSync, closeSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,6 +11,12 @@ const requiredFiles = [
   'stock-fund-macos-arm64.app.tar.gz', 'stock-fund-macos-arm64.app.tar.gz.sig',
   'stock-fund-macos-arm64.dmg',
 ]
+const installerByPlatform = {
+  'windows-x86_64': 'stock-fund-windows-x64.exe',
+  'windows-x86_64-nsis': 'stock-fund-windows-x64.exe',
+  'darwin-aarch64': 'stock-fund-macos-arm64.app.tar.gz',
+  'darwin-aarch64-app': 'stock-fund-macos-arm64.app.tar.gz',
+}
 
 export function compareVersions(left, right) {
   const leftParts = stable.exec(left)
@@ -48,12 +55,35 @@ export function checkAssets(assets, baseUrl) {
   }))
 }
 
+export function buildRequired(assets) {
+  // A draft with a feed has reached finalization. Preserve its signed artifacts on retries.
+  return !assets.some(asset => asset.name === 'latest.json')
+}
+
+export function checkUnchangedAssets(before, after) {
+  for (const asset of Object.values(before)) {
+    const current = after[asset.name]
+    if (current?.id !== asset.id || current.size !== asset.size || current.digest !== asset.digest) {
+      throw new Error('Release asset changed during verification: ' + asset.name)
+    }
+  }
+}
+
 export function checkSignedVersion(signatureText, version) {
   const fields = signatureText.split(/\r?\n/)[2]?.split('\t') ?? []
   const versions = fields.filter(field => field.startsWith('version:'))
   if (!fields[0]?.startsWith('trusted comment: ') || versions.length !== 1 || versions[0] !== 'version:' + version) {
     throw new Error('Update signature version does not match ' + version)
   }
+}
+
+export function checkExistingFeed(previous, manifest, assets) {
+  if (previous.version !== manifest.version || Object.entries(manifest.platforms).some(([platform, expected]) => {
+    const entry = previous.platforms?.[platform]
+    const asset = assets[installerByPlatform[platform]]
+    return !entry || entry.signature !== expected.signature ||
+      (entry.url !== expected.url && entry.url !== asset.url)
+  })) throw new Error('Existing draft update feed differs from the verified assets')
 }
 
 function api(args, body) {
@@ -78,6 +108,13 @@ function verifyDraft(draft, tag, sha) {
   }
 }
 
+function verifyTag(repo, tag, sha, required = false) {
+  const existing = list(repo + '/tags?per_page=100').find(ref => ref.name === tag)
+  if (existing ? existing.commit.sha !== sha : required) {
+    throw new Error('Release tag does not identify the candidate commit: ' + tag)
+  }
+}
+
 function download(repo, asset, path) {
   const output = openSync(path, 'wx')
   try {
@@ -97,16 +134,15 @@ function prepare(repo, sha) {
     console.log('No newer stable version to release: ' + plan.tag)
     return
   }
-  const tags = list(repo + '/tags?per_page=100')
-  if (tags.some(tag => tag.name === plan.tag && tag.commit.sha !== sha)) {
-    throw new Error('Existing tag points to a different commit: ' + plan.tag)
-  }
+  verifyTag(repo, plan.tag, sha)
   const draft = plan.draft ?? writeApi('POST', repo + '/releases', {
     tag_name: plan.tag, target_commitish: sha, name: '盯盘管家 ' + plan.tag,
     draft: true, prerelease: false, generate_release_notes: true,
   })
   verifyDraft(draft, plan.tag, sha)
-  appendFileSync(process.env.GITHUB_OUTPUT, 'release_id=' + draft.id + '\nversion=' + version + '\n')
+  const assets = plan.draft ? list(repo + '/releases/' + draft.id + '/assets?per_page=100') : []
+  appendFileSync(process.env.GITHUB_OUTPUT,
+    'release_id=' + draft.id + '\nversion=' + version + '\nbuild_required=' + buildRequired(assets) + '\n')
   console.log('Prepared release draft ' + plan.tag + ' at ' + sha)
 }
 
@@ -144,30 +180,33 @@ function finalize(repo, sha) {
     const publicKey = Buffer.from(process.env.UPDATER_PUBLIC_KEY ?? '', 'base64')
     if (!publicKey.length) throw new Error('Missing updater public key')
     writeFileSync(join(work, 'updater.pub'), publicKey)
-    const windows = verifyUpdate(repo, assets, work, 'stock-fund-windows-x64.exe', version)
-    const mac = verifyUpdate(repo, assets, work, 'stock-fund-macos-arm64.app.tar.gz', version)
+    const signedInstallers = Object.fromEntries(
+      [...new Set(Object.values(installerByPlatform))].map(name => [name, verifyUpdate(repo, assets, work, name, version)]),
+    )
     const manifest = {
       version, notes: draft.body ?? '', pub_date: draft.created_at,
-      platforms: {
-        'windows-x86_64': windows, 'windows-x86_64-nsis': windows,
-        'darwin-aarch64': mac, 'darwin-aarch64-app': mac,
-      },
+      platforms: Object.fromEntries(Object.entries(installerByPlatform).map(([platform, name]) => [platform, signedInstallers[name]])),
     }
     const manifestPath = join(work, 'latest.json')
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
     verifyDraft(api([endpoint]), tag, sha)
     const existing = allAssets.find(asset => asset.name === 'latest.json')
+    let verifiedManifestPath = manifestPath
     if (existing) {
       const uploaded = join(work, 'uploaded.json')
       download(repo, existing, uploaded)
       const previous = JSON.parse(readFileSync(uploaded, 'utf8'))
-      if (previous.version !== version || Object.entries(manifest.platforms).some(([platform, expected]) =>
-        previous.platforms?.[platform]?.url !== expected.url ||
-        previous.platforms?.[platform]?.signature !== expected.signature)) {
-        throw new Error('Existing draft update feed differs from the verified assets')
-      }
+      checkExistingFeed(previous, manifest, assets)
+      verifiedManifestPath = uploaded
     } else {
       execFileSync('gh', ['release', 'upload', tag, manifestPath, '--repo', process.env.GITHUB_REPOSITORY], { stdio: 'inherit' })
+    }
+    const finalAssets = list(endpoint + '/assets?per_page=100')
+    checkUnchangedAssets(assets, checkAssets(finalAssets, baseUrl))
+    const manifestAsset = finalAssets.find(asset => asset.name === 'latest.json')
+    const manifestDigest = 'sha256:' + createHash('sha256').update(readFileSync(verifiedManifestPath)).digest('hex')
+    if (manifestAsset?.state !== 'uploaded' || manifestAsset.digest !== manifestDigest) {
+      throw new Error('Uploaded update feed differs from the verified feed')
     }
     if (!autoPublish) {
       console.log('Verified both platform signatures. Release retained as a draft: ' + tag)
@@ -177,9 +216,11 @@ function finalize(repo, sha) {
       throw new Error('A stable release already covers this version')
     }
     verifyDraft(api([endpoint]), tag, sha)
+    verifyTag(repo, tag, sha)
     const published = writeApi('PATCH', endpoint, { draft: false, make_latest: 'true' })
     if (published.draft || published.tag_name !== tag || published.id !== draft.id) throw new Error('Release was not published')
     console.log('Published ' + published.html_url)
+    verifyTag(repo, tag, sha, true)
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

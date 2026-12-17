@@ -10,6 +10,15 @@ permissions:
   contents: read
 
 jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test tests/release/desktop-release.test.mjs
+
   tests:
     runs-on: ubuntu-latest
     steps:
@@ -18,10 +27,9 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-      - run: node --test tests/release/desktop-release.test.mjs
       - run: npm ci --prefer-offline --no-audit --no-fund
       - run: google-chrome --version
-      - run: npm run test:e2e -- --workers=2 --reporter=line
+      - run: npm run test:e2e -- --workers=3 --reporter=line
 
   package:
     strategy:
@@ -87,7 +95,7 @@ jobs:
 
   publish-update:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [tests, package]
+    needs: [unit, tests, package]
     permissions:
       contents: write
     uses: ./.github/workflows/update-release.yml

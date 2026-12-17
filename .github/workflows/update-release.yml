@@ -25,6 +25,7 @@ jobs:
     outputs:
       release_id: ${{ steps.draft.outputs.release_id }}
       version: ${{ steps.draft.outputs.version }}
+      build_required: ${{ steps.draft.outputs.build_required }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,7 +41,7 @@ jobs:
 
   release:
     needs: prepare
-    if: needs.prepare.outputs.release_id != ''
+    if: needs.prepare.outputs.build_required == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -98,6 +99,10 @@ jobs:
 
   finalize:
     needs: [prepare, release]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.release_id != '' &&
+      (needs.release.result == 'success' ||
+      (needs.release.result == 'skipped' && needs.prepare.outputs.build_required == 'false'))
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
