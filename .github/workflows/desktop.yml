@@ -1,13 +1,36 @@
 name: Desktop build
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test tests/release/desktop-release.test.mjs
+
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --prefer-offline --no-audit --no-fund
+      - run: google-chrome --version
+      - run: npm run test:e2e -- --workers=3 --reporter=line
+
   package:
     strategy:
       fail-fast: false
@@ -29,7 +52,7 @@ jobs:
           node-version: '24'
           cache: npm
       - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
-      - run: npm ci
+      - run: npm ci --prefer-offline --no-audit --no-fund
       - run: npm run tauri -- build --bundles ${{ matrix.bundle }} --ci --no-sign --target ${{ matrix.target }}
       - name: Smoke test Windows installation
         if: runner.os == 'Windows'
@@ -69,3 +92,15 @@ jobs:
           name: desktop-${{ matrix.bundle }}
           path: ${{ matrix.path }}
           if-no-files-found: error
+
+  publish-update:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [unit, tests, package]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/update-release.yml
+    with:
+      publish: true
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
