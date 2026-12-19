@@ -1,4 +1,4 @@
-import { loadProviderHistory, withDeadline } from './chartSources'
+import { isMinutePeriod, loadProviderHistory, minutePeriods, withDeadline } from './chartSources'
 import type { ChartPeriod, HistoryPoint } from './chartSources'
 import { matchesTencentQuote, tencentQuoteSymbol } from './stockMarkets'
 import { isTauri } from '@tauri-apps/api/core'
@@ -153,7 +153,8 @@ export const addSymbol = (user: Session | null, data: AddSymbolData) => request(
 export async function loadHistory(row: Stock, period: ChartPeriod, signal?: AbortSignal): Promise<HistoryPoint[]> {
   if (demo) {
     const intraday = period === 'intraday'
-    const interval = intraday ? 0 : { '1d': 86400, '1w': 604800, '1m': 2592000 }[period]
+    const minutes = isMinutePeriod(period) ? minutePeriods[period] : 0
+    const dayInterval = intraday || isMinutePeriod(period) ? 0 : { '1d': 1, '1w': 7, '1m': 30 }[period]
     const price = Number(row.price)
     const tradingDay = Date.UTC(2026, 9, 9) / 1000
     let tradedValue = 0
@@ -170,7 +171,16 @@ export async function loadHistory(row: Stock, period: ChartPeriod, signal?: Abor
         return { time, open: close, close, high: close, low: close, volume,
           previousClose: row.price, averagePrice: tradedValue / tradedVolume }
       }
-      const time = tradingDay - interval * (179 - i)
+      const remaining = 179 - i
+      let time = tradingDay - dayInterval * 86400 * remaining
+      if (minutes) {
+        const barsPerSession = 120 / minutes
+        const barsPerDay = barsPerSession * 2
+        const tradingDaysAgo = Math.floor(remaining / barsPerDay)
+        const day = tradingDay - (tradingDaysAgo + Math.floor(tradingDaysAgo / 5) * 2) * 86400
+        const bar = barsPerDay - 1 - (remaining % barsPerDay)
+        time = day + (90 + (bar + 1) * minutes + (bar >= barsPerSession ? 90 : 0)) * 60
+      }
       return { time, open, close, high: Math.max(open, close) * 1.009, low: Math.min(open, close) * 0.993, volume }
     })
   }
@@ -182,7 +192,7 @@ export async function loadHistory(row: Stock, period: ChartPeriod, signal?: Abor
     return requestPublicData(url, '历史行情', signal)
   }
 
-  const clientId = import.meta.env.VITE_HISTORY_CLIENT_ID || 'fa5fd1943c7b386f172d6893dbfba10b'
+  const clientId = import.meta.env.VITE_HISTORY_CLIENT_ID || 'f057cbcbce2a86e2866ab8877db1d059'
   return loadProviderHistory(row, period, signal, requestPublicData, clientId)
 }
 

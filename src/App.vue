@@ -1,16 +1,14 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  PhArrowLineUp, PhCaretDown, PhChartLineUp, PhDotsSix, PhGearSix,
+  PhKeyReturn, PhMagnifyingGlass, PhPushPin, PhTrash, PhX,
+} from '@phosphor-icons/vue'
 import { desktopCommand, isTauri, listenTray, setWindowLayout, windowAction } from './desktop'
 import { normalizeShortcut, shortcutFromEvent } from './shortcuts'
 import { useTrayIcon } from './trayIcon'
 import WatchlistSparkline from './WatchlistSparkline.vue'
 import UpdatePanel from './UpdatePanel.vue'
-import settingsIcon from './icons/settings.svg'
-import searchIcon from './icons/search.svg'
-import pinIcon from './icons/pin.svg'
-import minimizeIcon from './icons/minus.svg'
-import closeIcon from './icons/x.svg'
-import deleteIcon from './icons/trash.svg'
 import {
   addSymbol, applyQuotes, deleteSymbol, demo, loadGroups, login,
   loadQuotes, saveDemoGroups, searchSymbols, sessionScope, sortSymbols, symbolKey,
@@ -123,15 +121,63 @@ const form = ref({ account: '', password: '' })
 const query = ref('')
 const searchVisible = ref(false)
 const searchInput = ref<HTMLInputElement | null>(null)
+const searchButton = ref<HTMLButtonElement | null>(null)
+const compactSearchInput = ref<HTMLInputElement | null>(null)
+const compactSearchButton = ref<HTMLButtonElement | null>(null)
+const toolbar = ref<HTMLElement | null>(null)
+const toolbarMenu = ref<HTMLElement | null>(null)
+const toolbarMenuPosition = ref<number | null>(null)
+let toolbarMenuOrigin: HTMLElement | null = null
 
 async function toggleSearch() {
   searchVisible.value = !searchVisible.value
   if (searchVisible.value) {
     await nextTick()
-    searchInput.value?.focus()
+    const input = compactList.value ? compactSearchInput.value : searchInput.value
+    input?.focus()
+  } else {
+    query.value = ''
+    results.value = []
+    status.value = ''
+    await nextTick()
+    const button = compactList.value ? compactSearchButton.value : searchButton.value
+    button?.focus()
   }
 }
+
+async function openToolbarMenu(event: MouseEvent | KeyboardEvent) {
+  if (!toolbar.value || panel.value === 'startup' || event.target instanceof HTMLInputElement) return
+  event.preventDefault()
+  const active = document.activeElement
+  if (toolbarMenu.value === null) {
+    toolbarMenuOrigin = active instanceof HTMLElement && toolbar.value.contains(active) ? active : toolbar.value
+  }
+  toolbarMenuPosition.value = event instanceof MouseEvent
+    ? event.clientX - toolbar.value.getBoundingClientRect().left : toolbar.value.clientWidth
+  await nextTick()
+  toolbarMenu.value?.querySelector('button')?.focus()
+}
+
+function handleToolbarKeydown(event: KeyboardEvent) {
+  if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) openToolbarMenu(event)
+}
+
+function closeToolbarMenu(restoreFocus = false) {
+  toolbarMenuPosition.value = null
+  if (restoreFocus) toolbarMenuOrigin?.focus()
+  toolbarMenuOrigin = null
+}
+
+function dismissToolbarMenuOutside(event: PointerEvent | FocusEvent) {
+  if (toolbarMenuPosition.value !== null && event.target instanceof Node && !toolbarMenu.value?.contains(event.target)) {
+    closeToolbarMenu()
+  }
+}
+
+watch([panel, compactList], () => closeToolbarMenu())
 const results = ref<Stock[]>([])
+const watchedKeys = computed(() => new Set(rows.value.map(symbolKey)))
+const isWatched = (row: Stock) => watchedKeys.value.has(symbolKey(row))
 const status = ref('')
 const quoteStatus = ref('')
 const busy = ref(false)
@@ -239,8 +285,11 @@ async function signOut() {
 async function search() {
   await run(async () => {
     results.value = []
-    if (!query.value.trim()) return
-    results.value = await searchSymbols(query.value.trim())
+    const term = query.value.trim()
+    if (!term) return
+    const matches = await searchSymbols(term)
+    if (!searchVisible.value || query.value.trim() !== term) return
+    results.value = matches
     if (!results.value.length) status.value = '没有匹配的股票'
   })
 }
@@ -306,6 +355,19 @@ function handleKeydown(event: KeyboardEvent) {
   if (event.defaultPrevented || event.repeat) return
   const target = event.target instanceof Element ? event.target : null
   if (target?.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return
+  if (event.key === 'Escape') {
+    if (toolbarMenuPosition.value !== null || searchVisible.value || panel.value !== 'list') return
+    if (selectedKey.value || compactList.value) {
+      event.preventDefault()
+      if (settings.value.compact) {
+        selectedKey.value = ''
+        windowAction('close').catch(report)
+      } else {
+        selectedKey.value = ''
+      }
+    }
+    return
+  }
   const shortcut = shortcutFromEvent(event)
   if (!shortcut) return
   if (!isTauri() && shortcut === activeShortcuts.value.shortcut) {
@@ -410,10 +472,11 @@ watch(() => rows.value.slice(0, 5).map((item) => {
 onMounted(async () => {
   const cleanup = await listenTray((action) => {
     if (action === 'settings') openSettings()
-    if (action === 'watchlist' || action === 'watchlist-focused') {
+    if (action === 'watchlist' || action === 'watchlist-focused' || action === 'watchlist-toggle') {
       const input = document.activeElement
-      const field = action === 'watchlist-focused' && input instanceof HTMLElement && input.dataset.shortcutField
+      const field = (action === 'watchlist-focused' || action === 'watchlist-toggle') && input instanceof HTMLElement && input.dataset.shortcutField
       if (isShortcutField(field)) settingsDraft.value[field] = activeShortcuts.value.shortcut ?? ''
+      else if (action === 'watchlist-toggle') windowAction('close').catch(report)
       else showWatchlist()
     }
     if (action === 'login') {
@@ -428,6 +491,8 @@ onMounted(async () => {
   unlisten = cleanup
   window.addEventListener('focus', refreshOnFocus)
   window.addEventListener('keydown', handleKeydown)
+  window.addEventListener('pointerdown', dismissToolbarMenuOutside)
+  window.addEventListener('focusin', dismissToolbarMenuOutside)
   await Promise.allSettled([
     desktopCommand('set_shortcut', { shortcut: activeShortcuts.value.shortcut || null }).catch(report),
     windowAction('setAlwaysOnTop', settings.value.pinned).catch(report),
@@ -443,6 +508,8 @@ onUnmounted(() => {
   unlisten?.()
   window.removeEventListener('focus', refreshOnFocus)
   window.removeEventListener('keydown', handleKeydown)
+  window.removeEventListener('pointerdown', dismissToolbarMenuOutside)
+  window.removeEventListener('focusin', dismissToolbarMenuOutside)
 })
 
 const quoteNumber = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 })
@@ -461,21 +528,26 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
 <template>
   <div class="shell" :class="{ compact: compactList }" :style="{ '--opacity': (panel === 'settings' ? settingsDraft.opacity : settings.opacity) / 100 }">
     <div v-if="!compactList" class="shell-glow" aria-hidden="true"></div>
-    <header class="toolbar" aria-label="应用工具栏" :data-tauri-drag-region="compactList ? '' : null">
+    <header ref="toolbar" class="toolbar" aria-label="应用工具栏" tabindex="0" title="右键打开菜单" @contextmenu="openToolbarMenu" @keydown="handleToolbarKeydown">
       <template v-if="compactList">
-        <div class="compact-controls">
-          <select v-model="groupId" class="group-select" aria-label="分组" title="切换分组" :disabled="busy || !groups.length">
-            <option v-for="item in groups" :key="item.group_id" :value="item.group_id">{{ item.group_name }}</option>
-          </select>
-          <div class="window-drag-handle" data-tauri-drag-region title="拖动窗口"></div>
-          <button type="button" class="icon-button" aria-label="精简模式" aria-pressed="true" title="展开完整模式" @click="toggleCompact"><img :src="settingsIcon" alt=""></button>
-        </div>
-        <div class="toolbar-actions">
-          <button type="button" class="icon-button" :aria-expanded="searchVisible" :disabled="!group" aria-label="搜索股票" title="搜索股票" @click="toggleSearch"><img :src="searchIcon" alt=""></button>
-          <button type="button" class="icon-button" :aria-pressed="settings.pinned" :disabled="busy" aria-label="窗口置顶" title="窗口置顶" @click="toggleWindowPin"><img :src="pinIcon" alt=""></button>
-          <button type="button" class="icon-button" aria-label="最小化" title="最小化" @click="windowAction('minimize').catch(report)"><img :src="minimizeIcon" alt=""></button>
-          <button type="button" class="icon-button" aria-label="隐藏到托盘" title="隐藏到托盘" @click="windowAction('close').catch(report)"><img :src="closeIcon" alt=""></button>
-        </div>
+        <form v-if="searchVisible" class="compact-search" @submit.prevent="search" @keydown.esc.prevent="toggleSearch">
+          <input ref="compactSearchInput" v-model="query" aria-label="股票名称或代码" placeholder="股票名称或代码">
+          <button class="icon-button" :disabled="busy" aria-label="搜索" title="搜索"><PhMagnifyingGlass aria-hidden="true" /></button>
+          <button type="button" class="cancel-compact-search" aria-label="取消搜索" @click="toggleSearch">取消</button>
+        </form>
+        <template v-else>
+          <div class="compact-group" :title="group?.group_name || '切换分组'">
+            <span aria-hidden="true">{{ group?.group_name || '分组' }}</span>
+            <PhCaretDown :size="12" weight="bold" aria-hidden="true" />
+            <select v-model="groupId" class="group-select" aria-label="分组" :disabled="busy || !groups.length">
+              <option v-for="item in groups" :key="item.group_id" :value="item.group_id">{{ item.group_name }}</option>
+            </select>
+          </div>
+          <div class="window-drag-handle" data-tauri-drag-region title="拖动窗口"><PhDotsSix :size="18" aria-hidden="true" /></div>
+          <button ref="compactSearchButton" type="button" class="icon-button" :disabled="!group" aria-label="搜索股票" title="搜索股票" @click="toggleSearch"><PhMagnifyingGlass aria-hidden="true" /></button>
+          <button type="button" class="icon-button" :aria-pressed="settings.pinned" :disabled="busy" aria-label="窗口置顶" title="窗口置顶" @click="toggleWindowPin"><PhPushPin :weight="settings.pinned ? 'fill' : 'regular'" aria-hidden="true" /></button>
+        </template>
+        <button type="button" class="icon-button compact-close" aria-label="隐藏到托盘" title="快速隐藏（Esc）" @click="windowAction('close').catch(report)"><PhX aria-hidden="true" /></button>
       </template>
       <template v-else>
         <select v-if="listVisible" v-model="groupId" class="group-select" aria-label="分组" :disabled="busy || !groups.length">
@@ -485,10 +557,16 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
         <div class="toolbar-actions">
           <button v-if="listVisible" type="button" class="layout-button" aria-label="精简模式" aria-pressed="false" @click="toggleCompact">精简</button>
           <span v-if="demo" class="mode">离线样本</span>
-          <button v-if="listVisible" type="button" class="icon-button" :aria-expanded="searchVisible" :disabled="!group" aria-label="搜索股票" title="搜索股票" @click="toggleSearch"><img :src="searchIcon" alt=""></button>
-          <button type="button" class="icon-button" :disabled="panel === 'startup'" aria-label="设置" title="设置" @click="openSettings"><img :src="settingsIcon" alt=""></button>
+          <button v-if="listVisible" ref="searchButton" type="button" class="icon-button" :aria-expanded="searchVisible" :disabled="!group" aria-label="搜索股票" title="搜索股票" @click="toggleSearch"><PhMagnifyingGlass aria-hidden="true" /></button>
+          <button v-if="panel !== 'settings'" type="button" class="icon-button" :disabled="panel === 'startup'" aria-label="设置" title="应用设置" @click="openSettings"><PhGearSix aria-hidden="true" /></button>
         </div>
       </template>
+      <div v-if="toolbarMenuPosition !== null" ref="toolbarMenu" class="toolbar-menu" role="group" aria-label="窗口操作"
+        :style="{ '--toolbar-menu-x': `${toolbarMenuPosition}px` }" @keydown.esc.prevent.stop="closeToolbarMenu(true)">
+        <button v-if="compactList" type="button" @click="toggleCompact">退出精简模式</button>
+        <button type="button" @click="closeToolbarMenu(); openSettings()">应用设置</button>
+        <button v-if="compactList" type="button" @click="closeToolbarMenu(true); windowAction('minimize').catch(report)">最小化</button>
+      </div>
     </header>
 
     <main class="content">
@@ -507,11 +585,15 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
       <form v-else-if="panel === 'settings'" class="surface settings panel-enter" @submit.prevent="saveSettings">
         <div class="panel-heading">
           <h1>应用设置</h1>
-          <p class="muted">调整窗口显示、菜单栏图标与快捷键。</p>
+          <p class="stealth-tip"><strong>快速隐蔽</strong><span>按 <kbd>{{ settingsDraft.shortcut || '未设置快捷键' }}</kbd> 显示或隐藏窗口；精简模式下也可按 Esc 隐藏。</span></p>
         </div>
         <label class="setting-row"><span>精简列表</span><input v-model="settingsDraft.compact" type="checkbox"></label>
         <label class="setting-row"><span>窗口置顶</span><input v-model="settingsDraft.pinned" type="checkbox"></label>
-        <label class="setting-row"><span>窗口不透明度</span><input v-model.number="settingsDraft.opacity" type="range" min="0" max="100"></label>
+        <div class="setting-row opacity-setting">
+          <label for="window-opacity">窗口不透明度</label>
+          <input id="window-opacity" v-model.number="settingsDraft.opacity" type="range" min="0" max="100">
+          <span class="opacity-value">{{ settingsDraft.opacity }}%</span>
+        </div>
         <div class="tray-icon-settings">
           <label class="setting-row">
             <span>菜单栏图标</span>
@@ -529,7 +611,7 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
           <span>{{ label }}</span>
           <input v-model="settingsDraft[field]" :data-shortcut-field="field" placeholder="未设置" autocomplete="off" spellcheck="false" @keydown="recordShortcut($event, field)">
         </label>
-        <p class="muted">点击输入框后按下组合键，或输入如 Alt+Z。留空可停用。唤出键全局生效，分组键在自选页面生效。</p>
+        <p class="muted">点击输入框后按下组合键，或输入如 Alt+Z。留空可停用。唤出键用于全局显示 / 隐藏，分组键在自选页面生效。</p>
         <label class="import-settings">导入旧版设置<input type="file" accept=".json,application/json" @change="importSettings"></label>
         <div class="settings-actions">
           <button type="button" :disabled="busy" @click="leaveSettings">取消</button>
@@ -538,18 +620,30 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
       </form>
       <StockChart v-else-if="selected" :stock="selected" :initial-period="settings.compact ? 'intraday' : '1d'" @close="selectedKey = ''" />
       <section v-else ref="watchlist" class="watchlist" @scroll.passive="saveListScroll">
-        <form v-if="group" v-show="searchVisible" class="search panel-enter" @submit.prevent="search" @keydown.esc="toggleSearch">
-          <input ref="searchInput" v-model="query" aria-label="股票名称或代码" placeholder="股票名称或代码">
-          <button :disabled="busy">搜索</button>
+        <form v-if="group && !compactList" v-show="searchVisible" class="search panel-enter" role="search" @submit.prevent="search" @keydown.esc.prevent="toggleSearch">
+          <div class="search-field">
+            <PhMagnifyingGlass :size="16" aria-hidden="true" />
+            <input ref="searchInput" v-model="query" aria-label="股票名称或代码" placeholder="输入股票名称或代码" autocomplete="off">
+            <button v-if="query" type="button" class="search-clear" aria-label="清空搜索" title="清空搜索" @click="query = ''; results = []; searchInput?.focus()"><PhX :size="14" aria-hidden="true" /></button>
+            <kbd v-else aria-hidden="true"><PhKeyReturn :size="14" /></kbd>
+          </div>
+          <button class="search-submit" :disabled="busy || !query.trim()">{{ busy ? '搜索中…' : '搜索' }}</button>
         </form>
-        <ul v-if="searchVisible && results.length" class="surface results panel-enter">
-          <li v-for="item in results" :key="symbolKey(item)">
-            <span class="result-name">{{ item.info_name }} <small>{{ item.info_code }}</small></span>
-            <button :disabled="busy" @click="modify('add', item)">添加</button>
-          </li>
-        </ul>
+        <div v-if="searchVisible && results.length" class="search-results">
+          <ul class="surface results panel-enter">
+            <li v-for="item in results" :key="symbolKey(item)">
+              <span class="result-name">{{ item.info_name }} <small>{{ item.info_code }}</small></span>
+              <button :disabled="busy || isWatched(item)" @click="modify('add', item)">{{ isWatched(item) ? '已添加' : '添加' }}</button>
+            </li>
+          </ul>
+        </div>
         <p v-if="quoteStatus" class="notice" role="status">{{ quoteStatus }}</p>
-        <p v-if="!rows.length" class="surface empty">暂无自选</p>
+        <div v-if="!rows.length" class="surface empty panel-enter">
+          <PhChartLineUp :size="36" weight="duotone" aria-hidden="true" />
+          <strong>暂无自选股票</strong>
+          <p>搜索名称或代码，添加后在这里查看行情。</p>
+          <button v-if="group && !searchVisible" type="button" class="empty-action" @click="toggleSearch">添加自选</button>
+        </div>
         <div v-else class="surface quote-table">
           <ul class="quotes">
             <li v-for="(row, index) in rows" :key="symbolKey(row)" class="quote-row">
@@ -559,12 +653,12 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
               </button>
               <WatchlistSparkline v-if="!compactList" :row="row" :user="user" :group-id="groupId" />
               <div class="quote-values">
-                <span class="quote-change" :class="{ down: Number(row.zdf) < 0, up: Number(row.zdf) > 0 }">{{ formatChange(row.zdf) }}</span>
                 <span class="quote-price">{{ formatPrice(row.price) }}</span>
+                <span class="quote-change" :class="{ down: Number(row.zdf) < 0, up: Number(row.zdf) > 0 }">{{ formatChange(row.zdf) }}</span>
               </div>
               <div v-if="!compactList" class="quote-actions">
-                <button :disabled="busy || index === 0" aria-label="置顶" title="置顶" @click="modify('pin', row)"><img :src="pinIcon" alt=""></button>
-                <button class="remove" :disabled="busy" aria-label="删除" title="删除" @click="modify('delete', row)"><img :src="deleteIcon" alt=""></button>
+                <button :disabled="busy || index === 0" aria-label="置顶" title="置顶" @click="modify('pin', row)"><PhArrowLineUp aria-hidden="true" /></button>
+                <button class="remove" :disabled="busy" aria-label="删除" title="删除" @click="modify('delete', row)"><PhTrash aria-hidden="true" /></button>
               </div>
             </li>
           </ul>
@@ -613,10 +707,10 @@ button, input, select {
   padding: 6px 9px;
   transition: background .18s var(--ease), border-color .18s var(--ease), box-shadow .18s var(--ease), color .18s var(--ease), transform .18s var(--ease);
 }
-button { cursor: pointer; white-space: nowrap; }
+button { cursor: pointer; white-space: nowrap; -webkit-tap-highlight-color: transparent; }
 button:enabled:hover { background: #f0f4f8; border-color: rgba(31, 95, 139, 0.28); }
 button:enabled:active { transform: translateY(0.5px); }
-button:disabled { cursor: default; opacity: .42; }
+button:disabled, select:disabled, input:disabled { cursor: default; opacity: .42; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input { min-width: 0; }
 input:focus, select:focus {
@@ -627,6 +721,7 @@ input:focus, select:focus {
 input::placeholder, .muted, small { color: var(--muted); }
 input[type=checkbox], input[type=range] { accent-color: var(--accent); }
 h1 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.3; }
+h2 { margin: 0; font-size: 13px; }
 p { margin: 0; }
 ul { margin: 0; padding: 0; list-style: none; }
 
@@ -662,6 +757,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .toolbar, .content { position: relative; z-index: 1; }
 .toolbar {
+  z-index: 2;
   min-height: 44px;
   padding: 6px 10px;
   display: flex;
@@ -691,16 +787,18 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .toolbar-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; }
 .icon-button {
+  display: grid;
+  place-items: center;
   width: 30px;
   height: 30px;
   padding: 0;
   border: 0;
   background: transparent;
   border-radius: 8px;
+  color: var(--muted);
+  font-size: 18px;
 }
-.icon-button:enabled:hover { background: var(--accent-soft); }
-.icon-button img, .quote-actions img { width: 14px; height: 14px; display: block; margin: auto; opacity: .7; }
-.icon-button:enabled:hover img { opacity: .95; }
+.icon-button:enabled:hover, .icon-button[aria-expanded=true] { color: var(--accent); background: var(--accent-soft); }
 .content { display: flex; flex: 1; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; overflow: auto; }
 .content > .notice { margin: 8px 10px 0; }
 .group-select {
@@ -723,21 +821,63 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .search {
   display: flex;
-  gap: 6px;
+  gap: 7px;
   margin: 8px 10px;
 }
-.search input {
+.search-field {
+  position: relative;
   flex: 1;
-  background: rgba(255, 255, 255, 0.88);
+  min-width: 0;
+}
+.search-field > svg {
+  position: absolute;
+  top: 50%;
+  left: 11px;
+  color: var(--muted);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.search input {
+  width: 100%;
+  height: 36px;
+  padding: 0 34px;
+  background: rgba(255, 255, 255, 0.92);
   box-shadow: var(--shadow-sm);
 }
-.search button {
+.search-field:focus-within > svg { color: var(--accent); }
+.search-field kbd {
+  position: absolute;
+  top: 50%;
+  right: 11px;
+  color: var(--muted);
+  display: grid;
+  opacity: .6;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.search-clear {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+.search-clear:enabled:hover { background: var(--accent-soft); border-color: transparent; }
+.search-submit {
+  min-width: 62px;
   color: var(--accent);
   font-weight: 600;
   background: var(--accent-soft);
   border-color: transparent;
 }
-.search button:enabled:hover {
+.search-submit:enabled:hover {
   background: rgba(31, 95, 139, 0.16);
   border-color: transparent;
 }
@@ -761,22 +901,41 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .watchlist > .notice { margin: 6px 10px; }
 .empty {
-  padding: 28px 12px;
+  min-height: 218px;
+  padding: 30px 20px;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 8px;
   text-align: center;
   color: var(--muted);
-  font-weight: 500;
 }
-.quote-table { margin-top: 6px; overflow: hidden; }
+.empty > svg { margin-bottom: 4px; color: var(--accent); }
+.empty strong { color: var(--ink); font-size: 14px; font-weight: 650; }
+.empty p { max-width: 240px; font-size: 12px; }
+.empty-action { margin-top: 6px; padding-inline: 14px; color: var(--accent); font-weight: 600; background: var(--accent-soft); border-color: transparent; }
+.empty-action:enabled:hover { background: rgba(31, 95, 139, 0.16); border-color: transparent; }
+.quote-table {
+  margin-top: 6px;
+  overflow: hidden;
+  border-color: rgba(26, 35, 48, 0.08);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow: 0 5px 20px rgba(26, 35, 48, 0.045);
+}
 .quote-row {
+  position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 44px minmax(58px, auto) auto;
+  grid-template-columns: minmax(0, 1fr) 44px minmax(64px, auto) auto;
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  transition: background .18s var(--ease);
+  gap: 9px;
+  min-height: 62px;
+  padding: 9px 10px 9px 12px;
+  transition: background .18s var(--ease), box-shadow .18s var(--ease);
 }
 .quote-row + .quote-row { border-top: 1px solid var(--line); }
 .quote-row:hover { background: rgba(31, 95, 139, 0.05); }
+.quote-row:focus-within { background: rgba(31, 95, 139, 0.065); box-shadow: inset 2px 0 var(--accent); }
 .stock {
   display: grid;
   justify-items: start;
@@ -792,6 +951,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+  font-size: 14px;
   font-weight: 650;
   letter-spacing: -0.01em;
 }
@@ -800,108 +960,167 @@ ul { margin: 0; padding: 0; list-style: none; }
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
 }
-.quote-values { display: grid; text-align: right; font-variant-numeric: tabular-nums; gap: 1px; }
-.quote-price { font-size: 11px; color: var(--muted); }
+.quote-values { display: grid; justify-items: end; text-align: right; font-variant-numeric: tabular-nums; gap: 4px; }
+.quote-price { color: var(--ink); font-size: 15px; font-weight: 700; line-height: 1; letter-spacing: -0.025em; }
 .quote-change {
-  font-size: 13px;
-  font-weight: 700;
+  min-width: 58px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.15;
+  text-align: center;
   letter-spacing: -0.02em;
-  transition: color .2s var(--ease);
+  transition: color .2s var(--ease), background .2s var(--ease);
 }
 .quote-change.up {
   color: var(--up);
-  text-shadow: 0 0 18px rgba(214, 59, 74, 0.18);
+  background: var(--up-soft);
 }
 .quote-change.down {
   color: var(--down);
-  text-shadow: 0 0 18px rgba(13, 138, 106, 0.16);
+  background: var(--down-soft);
 }
-.quote-actions { display: flex; gap: 2px; opacity: 0.55; transition: opacity .18s var(--ease); }
-.quote-row:hover .quote-actions { opacity: 1; }
+.quote-actions { display: flex; gap: 2px; color: var(--muted); }
 .quote-actions button {
-  width: 24px;
-  height: 24px;
+  display: grid;
+  place-items: center;
+  font-size: 16px;
+  width: 26px;
+  height: 26px;
   border: 0;
   background: transparent;
   padding: 0;
   border-radius: 7px;
 }
-.quote-actions button:enabled:hover { background: var(--accent-soft); }
-.quote-actions img { width: 12px; height: 12px; }
-.quote-actions .remove:enabled:hover { background: var(--up-soft); }
+.quote-actions button:enabled:hover { color: var(--accent); background: var(--accent-soft); }
+.quote-actions .remove:enabled:hover { color: var(--up); background: var(--up-soft); }
 .compact {
   --compact-text: #bdbdbd;
-  padding: 0 28px 36px 22px;
+  padding: 0 16px 36px 12px;
   background: transparent;
   color: var(--compact-text);
-  text-shadow: 0 1px 2px rgb(0 0 0 / 80%);
+  text-shadow: 0 1px 1px rgb(0 0 0 / 62%);
 }
 .compact .toolbar {
-  min-height: 53px;
-  padding: 0 4px 0 0;
-  align-items: end;
-  gap: 0;
-  border-color: #ddd;
+  flex: 0 0 34px;
+  min-height: 34px;
+  margin-inline: -7px;
+  padding: 0 2px;
+  gap: 2px;
+  border-color: rgb(255 255 255 / 10%);
   background: transparent;
   backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
-.compact .toolbar-actions { gap: 0; }
-.compact-controls {
-  position: absolute;
-  inset: 0 4px auto 0;
-  height: 24px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
+.compact .toolbar > .icon-button, .compact .window-drag-handle { opacity: .24; transition: opacity .16s ease, background .16s ease; }
+.compact .toolbar > .compact-close { opacity: .42; }
+.compact .toolbar:hover > .icon-button, .compact .toolbar:hover .window-drag-handle,
+.compact .toolbar:focus-within > .icon-button, .compact .toolbar:focus-within .window-drag-handle { opacity: 1; }
+.compact .toolbar:hover { border-color: rgb(255 255 255 / 26%); }
 .window-drag-handle {
-  flex: 1;
-  height: 20px;
+  flex: 1 0 20px;
+  height: 28px;
   display: grid;
   place-items: center;
   cursor: move;
-  -webkit-app-region: drag;
-  app-region: drag;
 }
-.window-drag-handle::before {
-  content: "";
-  width: 26px;
-  height: 5px;
-  border-block: 1px solid currentColor;
-  filter: drop-shadow(0 1px 1px rgb(0 0 0 / 80%));
-}
+.window-drag-handle > svg { pointer-events: none; }
 .compact .icon-button {
-  width: 32px;
-  height: 28px;
-  border-radius: 4px;
+  flex: 0 0 25px;
+  width: 25px;
+  height: 27px;
+  border-radius: 5px;
+  font-size: 17px;
+  color: #f2f3f5;
 }
-.compact .icon-button img {
-  width: 18px;
-  height: 18px;
-  opacity: 1;
-  filter: invert(1) drop-shadow(0 1px 1px rgb(0 0 0 / 80%));
+.compact .icon-button svg { filter: drop-shadow(0 1px 1px rgb(0 0 0 / 80%)); }
+.compact .icon-button:enabled:hover,
+.compact .icon-button[aria-pressed=true],
+.compact .icon-button[aria-expanded=true] { color: #fff; background: rgb(255 255 255 / 14%); }
+.compact .compact-close:enabled:hover { background: rgb(204 87 87 / 32%); }
+.compact-group {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 45%;
+  height: 27px;
+  padding: 0 3px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
 }
-.compact .icon-button:enabled:hover, .compact .icon-button[aria-pressed=true] {
-  background: rgb(255 255 255 / 15%);
-}
-.compact-controls .icon-button { width: 24px; height: 22px; }
-.compact-controls .icon-button[aria-pressed=true]:not(:hover) { background: transparent; }
-.compact-controls .icon-button img { width: 14px; height: 14px; }
+.compact-group:hover, .compact-group:focus-within { background: rgb(255 255 255 / 14%); }
+.compact-group span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.compact-group > svg { flex: none; }
 .compact .group-select {
-  max-width: 50%;
-  padding: 0 2px;
-  border: 0;
-  background: transparent;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  opacity: 0;
   cursor: pointer;
   font-size: 11px;
-  text-overflow: ellipsis;
-  text-shadow: inherit;
 }
-.compact .group-select option {
-  background: var(--surface-solid);
-  color: var(--ink);
-  font-size: 13px;
+.compact .group-select option { background: var(--surface-solid); color: var(--ink); font-size: 13px; }
+.toolbar-menu {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  left: clamp(0px, var(--toolbar-menu-x), calc(100% - 124px));
+  display: grid;
+  width: 124px;
+  padding: 4px;
+  border: 1px solid rgb(255 255 255 / 16%);
+  border-radius: 8px;
+  background: #25282d;
+  color: #f2f3f5;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 30%);
+  text-shadow: none;
+  line-height: 1.4;
 }
+.toolbar-menu button {
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  text-align: left;
+  font-size: 12px;
+}
+.toolbar-menu button:enabled:hover, .toolbar-menu button:focus-visible { background: rgb(255 255 255 / 12%); }
+.compact-search {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.compact-search input {
+  flex: 1;
+  width: 0;
+  height: 26px;
+  padding: 0 6px;
+  border-color: rgb(255 255 255 / 32%);
+  border-radius: 5px;
+  background: rgb(20 22 25 / 50%);
+  color: #f2f3f5;
+  font-size: 11px;
+}
+.compact-search input::placeholder { color: #bdbdbd; }
+.compact-search input:focus { border-color: rgb(255 255 255 / 64%); box-shadow: none; }
+.cancel-compact-search {
+  height: 27px;
+  padding: 0 3px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  font-size: 11px;
+}
+.cancel-compact-search:enabled:hover { background: rgb(255 255 255 / 14%); }
 .compact .watchlist { scrollbar-width: none; }
 .compact .quote-table, .compact .empty, .compact .results, .compact .notice {
   margin-inline: 0;
@@ -920,10 +1139,15 @@ ul { margin: 0; padding: 0; list-style: none; }
   border: 0;
 }
 .compact .quote-row:hover { background: rgb(255 255 255 / 8%); }
+.compact .quote-row:focus-within { background: rgb(255 255 255 / 10%); box-shadow: none; }
 .compact .stock { padding: 0; text-shadow: inherit; }
 .compact .stock-name { font-size: 14px; font-weight: 500; }
-.compact .quote-values { grid-template-columns: 59px 47px; gap: 3px; }
+.compact .quote-values { grid-template-columns: 54px 45px; gap: 3px; }
 .compact .quote-price, .compact .quote-change {
+  min-width: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   font-size: 12px;
   font-weight: 650;
   letter-spacing: -0.02em;
@@ -931,20 +1155,30 @@ ul { margin: 0; padding: 0; list-style: none; }
   text-shadow: inherit;
 }
 .compact .quote-price { grid-area: 1 / 1; }
-.compact .search { margin-inline: 0; }
-.compact .search input {
-  border-color: rgb(255 255 255 / 45%);
+.compact .empty { min-height: 150px; padding: 20px 8px; text-shadow: inherit; }
+.compact .empty > svg, .compact .empty > p { display: none; }
+.compact .empty strong { color: inherit; font-size: 12px; }
+.compact .empty-action { color: inherit; background: rgb(255 255 255 / 10%); text-shadow: inherit; }
+.compact .search-results { position: sticky; top: 0; z-index: 1; }
+.compact .search-results .results {
+  position: absolute;
+  inset: 0 0 auto;
+  max-height: 125px;
+  margin: 3px 0 0;
+  overflow: auto;
+  border: 1px solid rgb(255 255 255 / 16%);
+  border-radius: 8px;
+  background: #25282d;
+  color: #f2f3f5;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 30%);
+  text-shadow: none;
+}
+.compact .result-name small, .compact .results button { color: inherit; }
+.compact .results button {
   background: transparent;
-  box-shadow: none;
   text-shadow: inherit;
 }
-.compact .search input::placeholder, .compact .result-name small,
-.compact .search button, .compact .results button { color: inherit; }
-.compact .search button, .compact .results button {
-  background: transparent;
-  text-shadow: inherit;
-}
-.compact .search button:enabled:hover, .compact .results button:enabled:hover {
+.compact .results button:enabled:hover {
   background: rgb(255 255 255 / 15%);
 }
 .results { margin: 0 10px 6px; }
@@ -969,30 +1203,110 @@ ul { margin: 0; padding: 0; list-style: none; }
   display: grid;
   gap: 12px;
   margin: 10px;
-  padding: 16px;
-  box-shadow: var(--shadow-md);
+  padding: 18px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow: 0 12px 32px rgba(26, 35, 48, 0.07);
 }
-.panel-heading { display: grid; gap: 4px; }
+.panel-heading { display: grid; gap: 5px; padding-bottom: 4px; }
+.panel-heading .muted { font-size: 12px; }
+.stealth-tip {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 9px 10px;
+  border: 1px solid rgba(31, 95, 139, .09);
+  border-radius: 9px;
+  color: var(--muted);
+  background: rgba(31, 95, 139, .055);
+  font-size: 11px;
+  line-height: 1.55;
+}
+.stealth-tip strong { color: var(--accent-deep); white-space: nowrap; }
+.stealth-tip kbd { padding: 1px 4px; border: 1px solid var(--line-strong); border-radius: 4px; color: var(--ink); background: rgba(255, 255, 255, .65); font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
 .panel-enter { animation: panel-in .28s var(--ease) both; }
-.login label, .import-settings { display: grid; gap: 5px; font-weight: 500; }
+.login label, .import-settings { display: grid; gap: 6px; font-weight: 500; }
+.login label input { height: 36px; }
+.login .primary { min-height: 36px; margin-top: 4px; }
 .setting-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  min-height: 32px;
-  padding: 4px 0;
+  gap: 10px;
+  min-height: 38px;
+  padding: 5px 0;
   border-bottom: 1px solid var(--line);
   font-weight: 500;
 }
 .setting-row:last-of-type { border-bottom: 0; }
 .setting-row input:not([type=checkbox]) { width: 48%; }
+.setting-row input[type=checkbox] {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: #cbd3dc;
+  box-shadow: inset 0 1px 2px rgba(26, 35, 48, .12);
+  cursor: pointer;
+}
+.setting-row input[type=checkbox]::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(26, 35, 48, .22);
+  transition: transform .2s var(--ease);
+}
+.setting-row input[type=checkbox]:checked { background: var(--accent); }
+.setting-row input[type=checkbox]:checked::after { transform: translateX(16px); }
+.opacity-setting { display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, 42%) 38px; }
+.opacity-setting input { width: 100% !important; padding: 0; border: 0; background: transparent; box-shadow: none; }
+.opacity-setting .opacity-value { color: var(--muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
+.setting-row input[type=range] { height: 20px; cursor: pointer; }
+.setting-row input[type=range]::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: #d5dee7; }
+.setting-row input[type=range]::-webkit-slider-thumb { width: 14px; height: 14px; margin-top: -5px; appearance: none; border: 3px solid #fff; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 1px rgba(31, 95, 139, .18), 0 2px 5px rgba(26, 35, 48, .18); }
 .tray-icon-settings { display: grid; gap: 6px; }
 .tray-icon-settings .setting-row img { margin-left: auto; object-fit: contain; }
-.tray-icon-upload { display: grid; gap: 5px; font-weight: 500; }
-.tray-icon-upload input { width: 100%; font-size: 11px; }
-.settings-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.import-settings input { width: 100%; font-size: 11px; }
+.tray-icon-upload { display: grid; gap: 6px; font-weight: 500; }
+.tray-icon-upload input, .import-settings input { width: 100%; padding: 5px; font-size: 11px; background: rgba(247, 249, 252, .8); }
+.tray-icon-upload input::file-selector-button, .import-settings input::file-selector-button {
+  margin-right: 8px;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--accent-deep);
+  background: var(--accent-soft);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.setting-row input[data-shortcut-field] { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; text-align: right; background: rgba(247, 249, 252, .85); }
+.settings-actions {
+  position: sticky;
+  z-index: 2;
+  bottom: -18px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 2px -18px -18px;
+  padding: 12px 18px 18px;
+  border-top: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(255, 255, 255, .82), rgba(255, 255, 255, .97) 35%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.settings-actions button { min-width: 82px; min-height: 34px; }
 .primary {
   background: linear-gradient(180deg, #256891, var(--accent));
   border-color: transparent;
@@ -1003,5 +1317,22 @@ ul { margin: 0; padding: 0; list-style: none; }
 .primary:enabled:hover {
   background: linear-gradient(180deg, #2a729d, var(--accent-deep));
   border-color: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}
+
+@media (max-width: 320px) {
+  .quote-row { grid-template-columns: minmax(0, 1fr) 44px minmax(60px, auto) auto; gap: 6px; padding-inline: 9px 7px; }
+  .quote-actions { gap: 0; }
+  .quote-actions button { width: 23px; }
+  .settings { padding-inline: 14px; }
+  .settings-actions { margin-inline: -14px; padding-inline: 14px; }
 }
 </style>

@@ -1,14 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { WatchStopHandle } from 'vue'
-import hqchart from 'hqchart/lib/umychart.vue.js'
+import { PhArrowLeft } from '@phosphor-icons/vue'
 import { createStockChart, toChartData } from './hqStockChart'
-import { isTauri } from '@tauri-apps/api/core'
-import { desktopCommand } from './desktop'
 import { demo, loadHistory } from './market'
 import type { ChartPeriod, QuoteMetrics, Stock } from './market'
 import { isUSMarket } from './stockMarkets'
-import backIcon from './icons/chevron-left.svg'
 
 const props = withDefaults(defineProps<{
   stock: Stock
@@ -16,7 +13,10 @@ const props = withDefaults(defineProps<{
 }>(), { initialPeriod: '1d' })
 defineEmits<{ close: [] }>()
 const period = ref(props.initialPeriod)
-const periods: [ChartPeriod, string][] = [['intraday', '分时'], ['1d', '日 K'], ['1w', '周 K'], ['1m', '月 K']]
+const periods: [ChartPeriod, string][] = [
+  ['intraday', '分时'], ['5min', '5 分'], ['15min', '15 分'], ['30min', '30 分'], ['60min', '60 分'],
+  ['1d', '日 K'], ['1w', '周 K'], ['1m', '月 K'],
+]
 const surface = ref<HTMLDivElement | null>(null)
 const status = ref('')
 const market = computed(() => String(props.stock.info_market))
@@ -27,6 +27,7 @@ type MetricKind = 'price' | 'amount' | 'volume' | '%'
 const detailFields: [label: string, key: keyof QuoteMetrics, kind?: MetricKind][] = [
   ['今开', 'open', 'price'], ['昨收', 'previousClose', 'price'],
   ['最高', 'high', 'price'], ['最低', 'low', 'price'],
+  ['成交量', 'volume', 'volume'], ['成交额', 'amount', 'amount'],
   ['换手率', 'turnover', '%'], ['振幅', 'amplitude', '%'],
   ['量比', 'volumeRatio'], ['市盈率(TTM)', 'pe'],
   ['市净率', 'pb'], ['总市值', 'marketCap', 'amount'],
@@ -74,7 +75,7 @@ onMounted(() => {
         if (data) {
           const snapshot = JSON.stringify(data)
           if (snapshot !== lastData) {
-            chart ??= createStockChart(hqchart.JSChart, host, selectedPeriod)
+            chart ??= createStockChart(host, selectedPeriod)
             if (chart.render(data)) lastData = snapshot
           }
         } else {
@@ -93,14 +94,6 @@ onMounted(() => {
   }, { immediate: true })
 })
 
-function openCredit() {
-  if (isTauri()) {
-    desktopCommand('open_chart_credit').catch((error) => { status.value = String(error) })
-  } else {
-    window.open('https://github.com/jones2000/HQChart', '_blank', 'noopener,noreferrer')
-  }
-}
-
 onUnmounted(() => stop?.())
 </script>
 
@@ -108,29 +101,25 @@ onUnmounted(() => stop?.())
   <section class="chart panel-enter">
     <div class="chart-heading">
       <div class="chart-title">
-        <h1>{{ stock.info_name }}</h1>
+        <h1 :title="stock.info_name">{{ stock.info_name }}</h1>
         <small>{{ stock.info_code }}</small>
       </div>
-      <button class="chart-back" type="button" @click="$emit('close')"><img :src="backIcon" alt="">返回自选</button>
+      <button class="chart-back" type="button" @click="$emit('close')"><PhArrowLeft :size="15" aria-hidden="true" />返回自选</button>
     </div>
-    <details v-if="stock.metrics" class="chart-metrics">
-      <summary aria-label="展开或收起行情摘要">
-        <span>成交量 <strong>{{ formatMetric(stock.metrics.volume, 'volume') }}</strong></span>
-        <span>成交额 <strong>{{ formatMetric(stock.metrics.amount, 'amount') }}</strong></span>
-      </summary>
-      <dl>
+    <div class="chart-metrics">
+      <dl v-if="stock.metrics">
         <div v-for="[label, key, kind] in detailFields" :key="key">
           <dt>{{ label }}</dt>
           <dd>{{ formatMetric(stock.metrics[key], kind) }}</dd>
         </div>
       </dl>
-    </details>
+      <p v-else>暂无行情资料</p>
+    </div>
     <div class="periods" role="group" aria-label="图表周期">
       <button v-for="[value, label] in periods" :key="value" type="button" :aria-pressed="period === value" @click="period = value">{{ label }}</button>
     </div>
     <p v-if="status" class="chart-status" role="status">{{ status }}</p>
     <div class="chart-surface"><div ref="surface" class="chart-canvas"></div></div>
-    <a href="https://github.com/jones2000/HQChart" target="_blank" rel="noopener noreferrer" @click.prevent="openCredit">图表由 HQChart 提供</a>
   </section>
 </template>
 
@@ -149,16 +138,22 @@ onUnmounted(() => stop?.())
   to { opacity: 1; transform: translateY(0); }
 }
 .chart-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.chart-title { display: grid; gap: 1px; min-width: 0; }
-.chart-heading h1 { overflow-wrap: anywhere; letter-spacing: -0.02em; }
+.chart-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.chart-heading h1 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .chart-title small {
+  flex: none;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
 }
 .chart-back {
   display: flex;
+  flex: none;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   color: var(--accent);
   font-size: 11px;
   font-weight: 600;
@@ -171,26 +166,28 @@ onUnmounted(() => stop?.())
   background: rgba(31, 95, 139, 0.16);
   border-color: transparent;
 }
-.chart-back img { width: 13px; height: 13px; }
 .chart-metrics {
+  padding: 8px 10px;
   color: var(--muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: rgba(255, 255, 255, 0.72);
 }
-.chart-metrics summary { cursor: pointer; padding: 2px 1px; }
-.chart-metrics summary span { display: inline-block; margin-inline-end: 10px; }
-.chart-metrics strong, .chart-metrics dd { color: var(--ink); font-weight: 600; }
 .chart-metrics dl {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(58px, 1fr));
-  gap: 6px 10px;
-  margin: 5px 0 0;
-  padding: 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.65);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px 6px;
+  margin: 0;
 }
-.chart-metrics dd { margin: 0; }
+.chart-metrics dd { margin: 1px 0 0; color: var(--ink); font-weight: 600; overflow-wrap: anywhere; }
+@media (max-width: 339px) {
+  .chart-metrics dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (min-width: 480px) {
+  .chart-metrics dl { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
 .periods {
   display: flex;
   gap: 3px;
@@ -202,12 +199,15 @@ onUnmounted(() => stop?.())
 }
 .periods button {
   flex: 1;
-  padding: 5px 4px;
+  min-width: 0;
+  padding: 5px 0;
   border: 0;
   border-radius: 7px;
   background: transparent;
   color: var(--muted);
+  font-size: 11px;
   font-weight: 600;
+  white-space: nowrap;
 }
 .periods button[aria-pressed=false]:enabled:hover {
   background: rgba(31, 95, 139, 0.06);
@@ -228,7 +228,7 @@ onUnmounted(() => stop?.())
 .chart-surface {
   flex: 1;
   position: relative;
-  min-height: 130px;
+  min-height: 210px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   overflow: hidden;
@@ -236,20 +236,13 @@ onUnmounted(() => stop?.())
   box-shadow: var(--shadow-sm);
 }
 .chart-canvas { position: absolute; inset: 0; }
-a {
-  align-self: flex-start;
-  font-size: 10px;
-  color: var(--muted);
-  text-decoration: none;
-  transition: color .18s ease;
-}
-a:hover { color: var(--accent); }
 @media (max-height: 350px) {
   .chart { gap: 5px; padding-block: 5px; }
-  .chart-title small { display: none; }
   .chart-heading h1 { font-size: 14px; }
+  .chart-metrics { padding-block: 6px; line-height: 1.25; }
+  .chart-metrics dl { row-gap: 4px; }
   .periods { padding: 2px; }
   .periods button { padding-block: 2px; }
-  .chart-surface { min-height: 96px; }
+  .chart-surface { min-height: 150px; }
 }
 </style>

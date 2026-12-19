@@ -6,6 +6,18 @@ test.beforeEach(async ({ page }) => {
   await expect(page.getByRole('button', { name: /示例沪市/ })).toBeVisible()
 })
 
+async function openSettingsFromToolbar(page: import('@playwright/test').Page) {
+  await page.getByRole('banner', { name: '应用工具栏' }).click({ button: 'right' })
+  await page.getByRole('button', { name: '应用设置' }).click()
+  await expect(page.getByRole('heading', { name: '应用设置' })).toBeVisible()
+}
+
+async function exitCompactFromToolbar(page: import('@playwright/test').Page) {
+  await page.locator('.window-drag-handle').click({ button: 'right' })
+  await page.getByRole('button', { name: '退出精简模式' }).click()
+  await expect(page.locator('.shell')).not.toHaveClass('shell compact')
+}
+
 test('切换分组并搜索、添加、置顶、删除，重启页面后保留结果', async ({ page }) => {
   await page.getByRole('combobox', { name: '分组' }).selectOption({ label: '基金' })
   const search = page.getByRole('textbox', { name: '股票名称或代码' })
@@ -31,22 +43,108 @@ test('打开图表、切换周期并返回自选', async ({ page }) => {
   await expect(page.locator('.sparkline polyline').first()).toBeVisible()
   await page.getByRole('button', { name: /示例沪市/ }).click()
   await expect(page.locator('canvas').first()).toBeVisible()
-  for (const label of ['分时', '周 K', '月 K', '日 K']) {
+  for (const label of ['分时', '5 分', '15 分', '30 分', '60 分', '周 K', '月 K', '日 K']) {
     const control = page.getByRole('button', { name: label, exact: true })
     await control.click()
     await expect(control).toHaveAttribute('aria-pressed', 'true')
     await expect(page.getByText('正在加载历史行情')).toBeHidden()
+    await expect(page.locator('canvas').first()).toBeVisible()
   }
   await page.getByRole('button', { name: '返回自选' }).click()
   await expect(page.locator('canvas')).toHaveCount(0)
   await expect(page.getByRole('combobox', { name: '分组' })).toBeVisible()
 })
 
+test('K 线支持普通滚轮和小幅滚动缩放', async ({ page }) => {
+  await page.getByRole('button', { name: /示例沪市/ }).click()
+  await page.getByRole('button', { name: '日 K', exact: true }).click()
+  const canvas = page.locator('.chart-canvas canvas').first()
+  const visibleBars = () => canvas.evaluate((element) => {
+    const chart = element as HTMLCanvasElement & {
+      JSChartContainer: { Frame: { SubFrame: { Frame: { XPointCount: number } }[] } }
+    }
+    return chart.JSChartContainer.Frame.SubFrame[0].Frame.XPointCount
+  })
+  await canvas.hover()
+  const initial = await visibleBars()
+  await page.mouse.wheel(0, -120)
+  await expect.poll(visibleBars).toBeLessThan(initial)
+  const zoomedIn = await visibleBars()
+  for (let step = 0; step < 3; step++) await page.mouse.wheel(0, 20)
+  await expect.poll(visibleBars).toBeGreaterThan(zoomedIn)
+})
+
+test('窄窗口中 K 线只在左侧完整显示价格和成交量刻度', async ({ page }) => {
+  await page.setViewportSize({ width: 290, height: 510 })
+  await page.addInitScript(() => {
+    const fillText = CanvasRenderingContext2D.prototype.fillText
+    CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxWidth) {
+      if (/^\d+(?:\.\d+)?[万亿]?$/.test(text)) {
+        const canvas = this.canvas
+        if (this.textAlign === 'right' && x < canvas.width / 3) {
+          if (x - this.measureText(text).actualBoundingBoxLeft < 0) {
+            canvas.dataset.clippedAxisLabel = String(text)
+          }
+          if (/[万亿]$/.test(text)) canvas.dataset.volumeAxisLabel = String(text)
+          else canvas.dataset.priceAxisLabel = String(text)
+        }
+        if (this.textAlign === 'left' && x > canvas.width * 2 / 3 && y < canvas.height - 20) {
+          canvas.dataset.rightAxisLabel = String(text)
+        }
+      }
+      fillText.call(this, text, x, y, maxWidth)
+    }
+  })
+  await page.reload()
+  await page.getByRole('button', { name: /示例沪市/ }).click()
+  await page.getByRole('button', { name: '日 K', exact: true }).click()
+  const canvas = page.locator('.chart-canvas canvas').first()
+  await expect(canvas).toHaveAttribute('data-price-axis-label', /\d/)
+  await expect(canvas).toHaveAttribute('data-volume-axis-label', /[万亿]/)
+  await expect(canvas).not.toHaveAttribute('data-right-axis-label')
+  await expect(canvas).not.toHaveAttribute('data-clipped-axis-label')
+})
+
+test('调整窗口大小和显示缩放后保持图表字号', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 2 })
+    const fillText = CanvasRenderingContext2D.prototype.fillText
+    CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxWidth) {
+      const label = String(text)
+      const fontPixels = Number(this.font.match(/([\d.]+)px/)?.[1])
+      const cssPixels = fontPixels * this.canvas.clientWidth / this.canvas.width
+      const sample = `${cssPixels}:${this.canvas.width}`
+      if (label.startsWith('开:')) this.canvas.dataset.priceTitle = sample
+      if (label.startsWith('MA5:')) this.canvas.dataset.indicatorTitle = sample
+      if (this.textAlign === 'right' && x < this.canvas.width / 3 && /^\d+\.\d+$/.test(label)) {
+        this.canvas.dataset.priceTick = sample
+      }
+      fillText.call(this, text, x, y, maxWidth)
+    }
+  })
+  await page.reload()
+  await page.getByRole('button', { name: /示例沪市/ }).click()
+  const canvas = page.locator('.chart-canvas canvas').first()
+  const fonts = { 'data-price-title': 11, 'data-indicator-title': 11, 'data-price-tick': 12 }
+  for (const [attribute, size] of Object.entries(fonts)) {
+    await expect(canvas).toHaveAttribute(attribute, `${size}:736`)
+  }
+
+  for (const [width, height, scale] of [[600, 610, 2], [480, 510, 1], [390, 510, 1], [450, 510, 2]]) {
+    await page.evaluate((value) => Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value }), scale)
+    await page.setViewportSize({ width, height })
+    const canvasWidth = (width - 22) * scale
+    for (const [attribute, size] of Object.entries(fonts)) {
+      await expect(canvas).toHaveAttribute(attribute, `${size}:${canvasWidth}`)
+    }
+  }
+})
+
 test('设置导入仅保留界面配置，并在最小尺寸显示精简列表', async ({ page }) => {
   await page.setViewportSize({ width: 230, height: 260 })
   await expect(page.getByRole('button', { name: '最小化' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '隐藏到托盘' })).toHaveCount(0)
-  await page.getByRole('button', { name: '设置' }).click()
+  await openSettingsFromToolbar(page)
   await page.getByLabel('导入旧版设置').setInputFiles({
     name: 'legacy.json', mimeType: 'application/json',
     buffer: Buffer.from(JSON.stringify({ config: { stockView: 'simple', startToTop: true, viewTransparency: 80 }, user: { token: 'fixture-only' } })),
@@ -57,10 +155,17 @@ test('设置导入仅保留界面配置，并在最小尺寸显示精简列表',
   await expect(page.locator('.shell')).toHaveClass('shell compact')
   await expect(page.locator('.sparkline')).toHaveCount(0)
   await expect(page.getByRole('button', { name: '窗口置顶' })).toHaveAttribute('aria-pressed', 'true')
-  await expect(page.getByRole('button', { name: '最小化' })).toBeVisible()
   await expect(page.getByRole('button', { name: '隐藏到托盘' })).toBeVisible()
+  await page.getByRole('banner', { name: '应用工具栏' }).click({ button: 'right' })
+  await expect(page.getByRole('button', { name: '最小化' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '退出精简模式' })).toBeVisible()
+  await page.getByRole('button', { name: '退出精简模式' }).click()
+  await expect(page.locator('.shell')).not.toHaveClass('shell compact')
+  await page.getByRole('button', { name: '精简模式' }).click()
+  await expect(page.locator('.shell')).toHaveClass('shell compact')
   await expect(page.getByRole('combobox', { name: '分组' })).toHaveCSS('font-size', '11px')
   await expect(page.locator('.window-drag-handle')).toHaveAttribute('data-tauri-drag-region', '')
+  await expect(page.locator('.toolbar')).not.toHaveAttribute('data-tauri-drag-region')
   for (const selector of ['.shell', '.toolbar', '.quote-table']) {
     await expect(page.locator(selector)).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
     await expect(page.locator(selector)).toHaveCSS('background-image', 'none')
@@ -96,9 +201,8 @@ test('精简模式从原分组打开分时，返回和重启后恢复滚动位�
   await page.reload()
   const group = page.getByRole('combobox', { name: '分组' })
   await group.selectOption({ label: '基金' })
-  const compact = page.getByRole('button', { name: '精简模式' })
-  await compact.click()
-  await expect(compact).toHaveAttribute('aria-pressed', 'true')
+  await page.getByRole('button', { name: '精简模式' }).click()
+  await expect(page.locator('.shell')).toHaveClass('shell compact')
   await expect(group.locator('option:checked')).toHaveText('基金')
   await page.setViewportSize({ width: 230, height: 365 })
   const list = page.locator('.watchlist')
@@ -118,14 +222,88 @@ test('精简模式从原分组打开分时，返回和重启后恢复滚动位�
 
   await page.reload()
   await expect(group).toHaveValue('2')
-  await expect(compact).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('.shell')).toHaveClass('shell compact')
   await expect.poll(() => list.evaluate(element => element.scrollTop)).toBe(160)
-  await compact.click()
-  await expect(compact).toHaveAttribute('aria-pressed', 'false')
+  await exitCompactFromToolbar(page)
+})
+
+test('精简版单行工具栏能切组、搜索和打开右键菜单', async ({ page }) => {
+  await page.setViewportSize({ width: 230, height: 365 })
+  await page.getByRole('button', { name: '精简模式' }).click()
+  await expect(page.locator('.shell')).toHaveClass('shell compact')
+
+  const toolbar = page.getByRole('banner', { name: '应用工具栏' })
+  const group = page.getByRole('combobox', { name: '分组' })
+  const drag = page.locator('.window-drag-handle')
+  const searchButton = page.getByRole('button', { name: '搜索股票' })
+  const pinButton = page.getByRole('button', { name: '窗口置顶' })
+  const closeButton = page.getByRole('button', { name: '隐藏到托盘' })
+
+  await expect(page.getByRole('button', { name: '更多操作' })).toHaveCount(0)
+  for (const control of [group, drag, searchButton, pinButton, closeButton]) {
+    await expect(control).toBeVisible()
+  }
+  const boxes = await Promise.all([group, drag, searchButton, pinButton, closeButton]
+    .map(control => control.boundingBox()))
+  expect(boxes.every(Boolean)).toBe(true)
+  const positions = boxes.map(box => ({ x: box!.x, right: box!.x + box!.width, y: box!.y }))
+  for (let index = 1; index < positions.length; index++) {
+    expect(positions[index].x).toBeGreaterThanOrEqual(positions[index - 1].right)
+    expect(Math.abs(positions[index].y - positions[0].y)).toBeLessThanOrEqual(8)
+  }
+  expect(positions[2].x).toBeGreaterThan(positions[0].right)
+  await expect(toolbar).not.toHaveAttribute('data-tauri-drag-region')
+  await expect(drag).toHaveAttribute('data-tauri-drag-region', '')
+
+  const rowY = (await page.locator('.quote-row').first().boundingBox())!.y
+  await searchButton.click()
+  const searchInput = page.getByRole('textbox', { name: '股票名称或代码' })
+  await expect(searchInput).toBeFocused()
+  await expect(closeButton).toBeVisible()
+  await expect(group).toHaveCount(0)
+  await expect(drag).toHaveCount(0)
+  await expect(searchButton).toHaveCount(0)
+  await expect(pinButton).toHaveCount(0)
+  expect((await page.locator('.quote-row').first().boundingBox())!.y).toBe(rowY)
+  await searchInput.fill('600000')
+  await searchInput.press('Enter')
+  await expect(page.getByRole('button', { name: '添加' })).toBeVisible()
+  expect((await page.locator('.quote-row').first().boundingBox())!.y).toBe(rowY)
+  await page.getByRole('button', { name: '取消搜索' }).click()
+  await expect(searchInput).toHaveCount(0)
+  await expect(group).toBeVisible()
+  await expect(searchButton).toBeVisible()
+  await expect(page.getByRole('button', { name: '添加' })).toHaveCount(0)
+  await searchButton.click()
+  const reopenedSearch = page.getByRole('textbox', { name: '股票名称或代码' })
+  await expect(reopenedSearch).toBeFocused()
+  await reopenedSearch.fill('600000')
+  await reopenedSearch.press('Escape')
+  await expect(reopenedSearch).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '添加' })).toHaveCount(0)
+
+  await drag.click({ button: 'right' })
+  const menu = page.getByRole('group', { name: '窗口操作' })
+  await expect(menu.getByRole('button', { name: '应用设置' })).toBeVisible()
+  await expect(menu.getByRole('button', { name: '最小化' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(menu).toBeHidden()
+  await toolbar.focus()
+  await page.keyboard.press('Shift+F10')
+  await expect(menu).toBeVisible()
+  await expect(menu.getByRole('button').first()).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(menu).toBeHidden()
+  await drag.click({ button: 'right' })
+  await drag.click()
+  await expect(menu).toBeHidden()
+  await drag.click({ button: 'right' })
+  await menu.getByRole('button', { name: '应用设置' }).click()
+  await expect(page.getByRole('heading', { name: '应用设置' })).toBeVisible()
 })
 
 test('自定义快捷键可唤出自选并左右切换分组，设置在重启后保留', async ({ page }) => {
-  await page.getByRole('button', { name: '设置' }).click()
+  await openSettingsFromToolbar(page)
   await page.getByLabel('唤出自选页面').fill('Alt+Q')
   const previousGroupShortcut = page.getByLabel('向左切换分组')
   await previousGroupShortcut.press('Alt+ArrowLeft')
@@ -145,14 +323,14 @@ test('自定义快捷键可唤出自选并左右切换分组，设置在重启�
   await expect(group).toBeVisible()
 
   await page.reload()
-  await page.getByRole('button', { name: '设置' }).click()
+  await openSettingsFromToolbar(page)
   await expect(page.getByLabel('唤出自选页面')).toHaveValue('Alt+Q')
   await expect(page.getByLabel('向左切换分组')).toHaveValue('Alt+ArrowLeft')
   await expect(page.getByLabel('向右切换分组')).toHaveValue('Alt+ArrowRight')
 })
 
 test('重复快捷键提示冲突且不覆盖已保存的设置', async ({ page }) => {
-  await page.getByRole('button', { name: '设置' }).click()
+  await openSettingsFromToolbar(page)
   await page.getByLabel('唤出自选页面').fill('Alt+Q')
   await page.getByLabel('向左切换分组').fill('Alt+ArrowLeft')
   await page.getByLabel('向右切换分组').fill('Alt+ArrowRight')
@@ -160,7 +338,7 @@ test('重复快捷键提示冲突且不覆盖已保存的设置', async ({ page 
   await expect(page.getByRole('combobox', { name: '分组' })).toBeVisible()
 
   const savedSettings = await page.evaluate(() => localStorage.getItem('desktop-settings'))
-  await page.getByRole('button', { name: '设置' }).click()
+  await openSettingsFromToolbar(page)
   await page.getByLabel('向左切换分组').fill('Alt+Q')
   await page.getByRole('button', { name: '保存设置' }).click()
 
@@ -179,7 +357,9 @@ test('模拟 Tauri 快捷键注册失败并通过托盘事件返回自选', asyn
         mockWindows('main')
         window.isTauri = true
         window.__shortcutBridge = { active: null, attempts: [] }
+        window.__windowActions = []
         mockIPC((command, args) => {
+          if (command === 'plugin:window|close') window.__windowActions.push(command)
           if (command === 'set_shortcut') {
             window.__shortcutBridge.attempts.push(args.shortcut)
             if (args.shortcut === 'Alt+W') throw new Error('快捷键已被占用')
@@ -193,13 +373,13 @@ test('模拟 Tauri 快捷键注册失败并通过托盘事件返回自选', asyn
     await route.fulfill({ response, body: html })
   })
   await page.reload()
-  await page.getByRole('button', { name: '设置' }).click()
+  await openSettingsFromToolbar(page)
   await page.getByLabel('唤出自选页面').fill('Alt+Q')
   await page.getByRole('button', { name: '保存设置' }).click()
   await expect(page.getByRole('combobox', { name: '分组' })).toBeVisible()
 
   const savedSettings = await page.evaluate(() => localStorage.getItem('desktop-settings'))
-  await page.getByRole('button', { name: '设置' }).click()
+  await openSettingsFromToolbar(page)
   await page.getByLabel('唤出自选页面').fill('Alt+W')
   await page.getByRole('button', { name: '保存设置' }).click()
   await expect.poll(() => page.evaluate(() => window.__shortcutBridge.attempts)).toContain('Alt+W')
@@ -224,4 +404,22 @@ test('模拟 Tauri 快捷键注册失败并通过托盘事件返回自选', asyn
   await emitWatchlist()
   await expect(page.getByRole('combobox', { name: '分组' })).toBeVisible()
   await expect(page.locator('canvas')).toHaveCount(0)
+
+  await page.getByRole('button', { name: '示例沪市' }).click()
+  await expect(page.locator('canvas').first()).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.locator('canvas')).toHaveCount(0)
+  expect(await page.evaluate(() => window.__windowActions)).toHaveLength(0)
+
+  await page.getByRole('button', { name: '精简模式' }).click()
+  await page.keyboard.press('Escape')
+  await expect.poll(() => page.evaluate(() => window.__windowActions)).toHaveLength(1)
+  await emitWatchlist('watchlist-toggle')
+  await expect.poll(() => page.evaluate(() => window.__windowActions)).toHaveLength(2)
+
+  await openSettingsFromToolbar(page)
+  await previousGroupShortcut.focus()
+  await emitWatchlist('watchlist-toggle')
+  await expect(previousGroupShortcut).toHaveValue('Alt+Q')
+  expect(await page.evaluate(() => window.__windowActions)).toHaveLength(2)
 })

@@ -99,16 +99,17 @@ fn main() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _, event| {
                     if event.state() == ShortcutState::Pressed {
-                        let focused = app
-                            .get_webview_window("main")
-                            .is_some_and(|window| window.is_focused().unwrap_or(false));
-                        show_main(app);
-                        let action = if focused {
-                            "watchlist-focused"
+                        let visible = app.get_webview_window("main").is_some_and(|window| {
+                            window.is_visible().unwrap_or(false)
+                                && !window.is_minimized().unwrap_or(false)
+                        });
+                        if visible {
+                            // The webview hides the window unless it is currently recording this shortcut.
+                            let _ = app.emit_to("main", "tray-action", "watchlist-toggle");
                         } else {
-                            "watchlist"
-                        };
-                        let _ = app.emit_to("main", "tray-action", action);
+                            show_main(app);
+                            let _ = app.emit_to("main", "tray-action", "watchlist");
+                        }
                     }
                 })
                 .build(),
