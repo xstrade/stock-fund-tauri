@@ -44,7 +44,8 @@
       "../THIRD_PARTY_NOTICES.md": "licenses/THIRD_PARTY_NOTICES.md",
       "../licenses/hqchart.txt": "licenses/hqchart.txt",
       "../licenses/jquery.txt": "licenses/jquery.txt",
-      "../licenses/lucide.txt": "licenses/lucide.txt"
+      "../licenses/lucide.txt": "licenses/lucide.txt",
+      "../licenses/phosphor.txt": "licenses/phosphor.txt"
     }
   }
 }

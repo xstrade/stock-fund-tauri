@@ -25,7 +25,7 @@ export async function setWindowLayout(compact: boolean) {
   await window.setSize(size)
 }
 
-type TrayAction = 'settings' | 'watchlist' | 'watchlist-focused' | 'login'
+type TrayAction = 'settings' | 'watchlist' | 'watchlist-focused' | 'watchlist-toggle' | 'login'
 
 export function listenTray(handler: (action: TrayAction) => void) {
   return isTauri() ? listen<TrayAction>('tray-action', ({ payload }) => handler(payload)) : Promise.resolve(() => {})

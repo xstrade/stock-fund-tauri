@@ -1,10 +1,12 @@
 import { expect, test, type Route } from '@playwright/test'
+import type { HistoryPoint } from '../../src/chartSources'
 
 type RequestRecord = {
   host?: string
   hostname?: string
   path: string
   token?: string
+  accountId?: string
   searchParams?: URLSearchParams
 }
 
@@ -70,6 +72,9 @@ for (const useTencent of [false, true]) {
         } } })
       }
       if (url.pathname.endsWith('/kline/get') && url.host === 'push2his.eastmoney.com') return route.fulfill({ headers, status: 503 })
+      if (url.pathname === '/push2his/api/qt/stock/kline/get' && url.host === 'noisy-disk-b11f.yxbzcy.workers.dev') {
+        return route.fulfill({ headers, status: 503 })
+      }
       if (url.pathname.endsWith('/kline/get') && url.host === 'push2.eastmoney.com') {
         return json({ data: { code: '600000', market: 1, klines: ['2026-11-12,10,11,12,9,1000'] } })
       }
@@ -89,11 +94,17 @@ for (const useTencent of [false, true]) {
     await page.getByRole('button', { name: '精简模式' }).click()
     await expect(page.getByText('15.23', { exact: true })).toBeVisible()
     await expect(page.getByText('+1.24%', { exact: true })).toBeVisible()
-    await page.getByRole('button', { name: '精简模式' }).click()
+    await page.getByRole('banner', { name: '应用工具栏' }).click({ button: 'right' })
+    await page.getByRole('button', { name: '退出精简模式' }).click()
     await page.getByRole('button', { name: /模拟沪市/ }).click()
     await expect(page.locator('canvas.jschart-drawing')).toBeVisible()
     await expect.poll(() => requests.filter(item => item.path.endsWith('/kline/get')).map(item => item.host))
-      .toEqual(['push2his.eastmoney.com', 'push2.eastmoney.com'])
+      .toEqual([
+        'push2his.eastmoney.com',
+        'noisy-disk-b11f.yxbzcy.workers.dev',
+        'noisy-disk-b11f.yxbzcy.workers.dev',
+        'push2.eastmoney.com',
+      ])
     await expect(page.getByText('正在加载历史行情')).toBeHidden()
     await expect(page.getByText(/行情数据源暂不可用|历史行情格式错误/)).toHaveCount(0)
     await expect.poll(() => page.evaluate(() => window.chartLabels)).toContain('收:11.00')
@@ -131,6 +142,7 @@ for (const instrument of [
     hoverPrice: '341.00',
     klineHost: 'push2.eastmoney.com',
     intradayHost: 'proxy.finance.qq.com',
+    primaryKlineHost: 'push2his.eastmoney.com',
   },
   {
     name: '美股分时、K线和搜索添加',
@@ -144,6 +156,7 @@ for (const instrument of [
     hoverPrice: '350.00',
     klineHost: 'push2his.eastmoney.com',
     intradayHost: 'push2delay2.eastmoney.com',
+    primaryKlineHost: 'push2his.eastmoney.com',
   },
 ]) {
   test(instrument.name, async ({ page }) => {
@@ -172,7 +185,8 @@ for (const instrument of [
       const url = new URL(request.url())
       const hostname = url.hostname
       if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers })
-      requests.push({ hostname, path: url.pathname, searchParams: url.searchParams })
+      requests.push({ hostname, path: url.pathname, token: request.headers().token,
+        accountId: request.headers().accountid, searchParams: url.searchParams })
 
       if (url.pathname.endsWith('/account/login')) {
         return json(route, { status: '000', data: { token: 'fixture', account_id: 1 } })
@@ -214,9 +228,41 @@ for (const instrument of [
         return route.fulfill({ headers, body: `v_${instrument.quoteSymbol}="${fields.join('~')}";` })
       }
       if (url.pathname.endsWith('/kline/get')) {
-        if (hostname !== instrument.klineHost) return route.fulfill({ headers, status: 503 })
+        const primary = hostname === instrument.primaryKlineHost
+        const extensionProxy = hostname === 'noisy-disk-b11f.yxbzcy.workers.dev'
+        const eastmoneyAuxiliary = ['push2.eastmoney.com', 'push2delay.eastmoney.com', 'push2delay2.eastmoney.com'].includes(hostname)
+        if (!primary && !extensionProxy && !eastmoneyAuxiliary) return route.fulfill({ headers, status: 503 })
         expect(url.searchParams.get('secid')).toBe(`${instrument.market}.${instrument.code}`)
-        const klines = ['2026-11-18,350,349,353,348,1000']
+        const klt = url.searchParams.get('klt')
+        expect(['5', '15', '30', '60', '101', '102', '103']).toContain(klt)
+        expect(url.searchParams.get('fqt')).toBe('1')
+        expect(url.searchParams.get('iscca')).toBe('1')
+        expect(url.searchParams.get('forcect')).toBe('1')
+        expect(url.searchParams.get('lmt')).toBe('600')
+        expect(url.searchParams.get('ut')).toBe('f057cbcbce2a86e2866ab8877db1d059')
+        expect(url.searchParams.get('fields1')).toBe('f1,f2,f3,f4,f5')
+        expect(url.searchParams.get('fields2')).toBe('f51,f52,f53,f54,f55,f56,f57,f59,f61')
+        if (primary && (instrument.market === '116' || klt === '5')) {
+          return route.fulfill({ headers, status: 503 })
+        }
+        if (extensionProxy) {
+          expect(url.pathname).toBe('/push2his/api/qt/stock/kline/get')
+          expect(request.headers().token).toBeUndefined()
+          expect(request.headers().accountid).toBeUndefined()
+        } else if (!primary) {
+          return route.fulfill({ headers, status: 503 })
+        }
+        const minutes = Number(klt)
+        const openingHour = instrument.market === '116' ? 9 : 22
+        const klines = [5, 15, 30, 60].includes(minutes)
+          ? [1, 2, 3].map((bar) => {
+            const end = new Date(Date.UTC(2026, 10, 20, openingHour, 30 + minutes * bar))
+            const candle = instrument.market === '105' && bar === 1
+              ? ',350,349.4,351,349.5,1000'
+              : ',350,350.5,351,349.5,1000'
+            return end.toISOString().slice(0, 16).replace('T', ' ') + candle
+          })
+          : ['2026-11-18,350,349,353,348,1000']
         return json(route, { data: {
           code: instrument.code, market: Number(instrument.market), klines,
         } })
@@ -272,17 +318,51 @@ for (const instrument of [
     const canvas = page.locator('canvas.jschart-drawing')
     await expect(canvas).toBeVisible()
     const currency = instrument.market === '116' ? '港元' : '美元'
-    await expect(page.locator('.chart-metrics')).toContainText('123.46万股')
-    await expect(page.locator('.chart-metrics')).toContainText(`4567.89万${currency}`)
-    await page.getByLabel('展开或收起行情摘要').click()
-    await expect(page.locator('.chart-metrics')).toContainText('昨收')
-    await expect(page.locator('.chart-metrics')).toContainText(instrument.market === '116' ? '348.400' : '352.45')
+    const f10 = page.locator('.chart-metrics')
+    await expect(f10).toBeVisible()
+    await expect(f10).toContainText('123.46万股')
+    await expect(f10).toContainText(`4567.89万${currency}`)
+    await expect(f10).toContainText('昨收')
+    await expect(f10).toContainText(instrument.market === '116' ? '348.400' : '352.45')
+    await expect(f10.getByText('F10 行情资料', { exact: true })).toHaveCount(0)
+    await expect(f10.locator('details, summary')).toHaveCount(0)
 
     for (const [period, klt] of [['日 K', '101'], ['周 K', '102'], ['月 K', '103']]) {
       await page.getByRole('button', { name: period, exact: true }).click()
       await expect.poll(() => requests.some(item => item.path.endsWith('/kline/get') &&
-        item.hostname === instrument.klineHost && item.searchParams?.get('klt') === klt)).toBe(true)
+        item.hostname === instrument.primaryKlineHost && item.searchParams?.get('klt') === klt)).toBe(true)
+      if (instrument.market === '116') {
+        await expect.poll(() => requests.some(item => item.hostname === 'noisy-disk-b11f.yxbzcy.workers.dev' &&
+          item.searchParams?.get('klt') === klt)).toBe(true)
+      }
       await expect(page.getByText(/行情数据源暂不可用|历史行情格式错误/)).toHaveCount(0)
+    }
+
+    const minutePeriods = [['5 分', '5', 935], ['15 分', '15', 945], ['30 分', '30', 1000], ['60 分', '60', 1030]] as const
+    for (const [period, klt, firstBarTime] of minutePeriods) {
+      await page.getByRole('button', { name: period, exact: true }).click()
+      await expect.poll(() => requests.some(item => item.path.endsWith('/kline/get') &&
+        item.hostname === instrument.primaryKlineHost && item.searchParams?.get('klt') === klt)).toBe(true)
+      if (instrument.market === '116' || klt === '5') {
+        await expect.poll(() => requests.some(item => item.hostname === 'noisy-disk-b11f.yxbzcy.workers.dev' &&
+          item.searchParams?.get('klt') === klt)).toBe(true)
+      }
+      await expect(page.getByText(/行情数据源暂不可用|历史行情格式错误/)).toHaveCount(0)
+      await expect.poll(() => canvas.evaluate((element) => {
+        const chart = element as HTMLCanvasElement & {
+          JSChartContainer: { GetKData(): { Data: { Date: number; Time: number; Close: number; Low: number }[] } | null }
+        }
+        return chart.JSChartContainer.GetKData()?.Data[0]?.Time
+      })).toBe(firstBarTime)
+      if (instrument.market === '105' && klt === '5') {
+        await expect.poll(() => canvas.evaluate((element) => {
+          const chart = element as HTMLCanvasElement & {
+            JSChartContainer: { GetKData(): { Data: { Close: number; Low: number }[] } | null }
+          }
+          const candle = chart.JSChartContainer.GetKData()?.Data[0]
+          return candle && { close: candle.Close, low: candle.Low }
+        })).toEqual({ close: 349.4, low: 349.4 })
+      }
     }
 
     await page.evaluate(() => { window.chartLabels = [] })
@@ -306,5 +386,95 @@ for (const instrument of [
       expect(labels).toContain('16:00')
       expect(labels).not.toContain('16:08')
     }
+
+    await page.setViewportSize({ width: 290, height: 260 })
+    const [name, code] = await Promise.all([
+      page.getByRole('heading', { name: instrument.nameText }).boundingBox(),
+      page.locator('.chart-title small').boundingBox(),
+    ])
+    expect(code!.x).toBeGreaterThan(name!.x)
+    expect(code!.y).toBeLessThan(name!.y + name!.height)
+    const [f10Bounds, periodsBounds] = await Promise.all([
+      f10.boundingBox(),
+      page.getByRole('group', { name: '图表周期' }).boundingBox(),
+    ])
+    expect(f10Bounds!.y).toBeGreaterThan(name!.y)
+    expect(f10Bounds!.y + f10Bounds!.height).toBeLessThan(periodsBounds!.y)
+    await expect(f10).toBeInViewport({ ratio: 0.95 })
+    const lastPeriod = page.getByRole('button', { name: '月 K', exact: true })
+    await lastPeriod.scrollIntoViewIfNeeded()
+    await expect(lastPeriod).toBeInViewport({ ratio: 1 })
+    await canvas.scrollIntoViewIfNeeded()
+    await expect(canvas).toBeInViewport({ ratio: 0.95 })
   })
 }
+
+test('A 股分钟 K 线按扩展来源使用新浪各周期数据，并保留成交股数', async ({ page }) => {
+  const requests: { host: string; scale?: string; datalen?: string; token?: string }[] = []
+  const headers = { 'access-control-allow-origin': '*' }
+  await page.route('https://**/*', async (route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    requests.push({ host: url.hostname, scale: url.searchParams.get('scale') ?? undefined,
+      datalen: url.searchParams.get('datalen') ?? undefined, token: request.headers().token })
+    if (url.hostname === 'push2his.eastmoney.com') return route.fulfill({ status: 503 })
+    if (url.hostname === 'money.finance.sina.com.cn') {
+      expect(url.pathname).toBe('/quotes_service/api/json_v2.php/CN_MarketData.getKLineData')
+      expect(url.searchParams.get('symbol')).toBe('sh600000')
+      expect(url.searchParams.get('ma')).toBe('no')
+      if (url.searchParams.get('scale') === '5' && url.searchParams.get('datalen') === '60') {
+        return route.fulfill({ status: 503 })
+      }
+      if (url.searchParams.get('scale') === '240') {
+        return route.fulfill({ headers, json: [
+          { day: '2026-11-19', open: '10.70', close: '10.80', high: '10.90', low: '10.60', volume: '876543' },
+        ] })
+      }
+      return route.fulfill({ headers, json: [
+        { day: '2026-11-20 09:35:00', open: '10.80', close: '10.82', high: '10.83', low: '10.79', volume: '123456' },
+        { day: '2026-11-20 09:40:00', open: '10.82', close: '10.84', high: '10.85', low: '10.81', volume: '234567' },
+      ] })
+    }
+    return route.abort()
+  })
+  await page.goto('/')
+  const result = await page.evaluate(async () => {
+    const modulePath = '/src/chartSources.ts'
+    const { loadProviderHistory } = await import(modulePath) as typeof import('../../src/chartSources')
+    const request = async (url: URL, label: string, signal: AbortSignal) => {
+      const response = await fetch(url, { signal })
+      if (!response.ok) throw new Error(`${label} failed`)
+      return response.json()
+    }
+    const row = { info_market: 1, info_code: '600000' }
+    const periods = ['5min', '15min', '30min', '60min'] as const
+    const output: [string, HistoryPoint[]][] = []
+    for (const period of periods) {
+      output.push([period, await loadProviderHistory(row, period, undefined, request, 'f057cbcbce2a86e2866ab8877db1d059')])
+    }
+    const daily = await loadProviderHistory(row, '1d', undefined, request, 'f057cbcbce2a86e2866ab8877db1d059')
+    return { minutes: output, daily }
+  })
+
+  expect(requests.filter(item => item.host === 'money.finance.sina.com.cn').map(item => item.scale))
+    .toEqual(['5', '15', '30', '60', '240', '5'])
+  expect(requests.filter(item => item.host === 'money.finance.sina.com.cn').map(item => [item.datalen, item.token]))
+    .toEqual([['600', undefined], ['600', undefined], ['600', undefined], ['600', undefined], ['600', undefined], ['60', undefined]])
+  for (const [, points] of (result as { minutes: [string, HistoryPoint[]][] }).minutes) {
+    expect(points).toHaveLength(2)
+    expect(points[0]).toMatchObject({
+      time: Date.parse('2026-11-20T09:35:00+08:00') / 1000,
+      volume: null,
+      volumeShares: 123456,
+    })
+    expect(points[1].volumeShares).toBe(234567)
+  }
+  const daily = (result as { daily: HistoryPoint[] }).daily
+  expect(daily).toHaveLength(1)
+  expect(daily[0]).toMatchObject({
+    time: Date.parse('2026-11-19T00:00:00Z') / 1000,
+    volumeShares: 876543,
+  })
+  expect(requests.filter(item => item.host === 'money.finance.sina.com.cn').map(item => item.scale))
+    .toEqual(['5', '15', '30', '60', '240', '5'])
+})
