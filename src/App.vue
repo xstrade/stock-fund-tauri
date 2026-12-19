@@ -570,7 +570,7 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
     </header>
 
     <main class="content">
-      <UpdatePanel :visible="panel === 'settings'" />
+      <UpdatePanel :visible="panel === 'settings'" :show-notice="panel !== 'startup'" @open-settings="openSettings" />
       <p v-if="status" class="notice" role="status">{{ status }}</p>
       <p v-if="panel === 'startup'" class="notice panel-enter" role="status">正在恢复会话…</p>
       <form v-else-if="panel === 'login'" class="surface login panel-enter" @submit.prevent="submitLogin">

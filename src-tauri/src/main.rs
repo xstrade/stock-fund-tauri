@@ -122,6 +122,7 @@ fn main() {
             session::load_session,
             session::save_session,
             session::clear_session,
+            updater::app_update_status,
             updater::check_app_update,
             updater::install_app_update,
             updater::restart_after_update
