@@ -43,6 +43,15 @@ export function releasePlan(version, releases, sha) {
   return { tag, skip: false, draft: matches[0] }
 }
 
+export function draftAssetBaseUrl(draft, releasesUrl) {
+  const prefix = releasesUrl + '/tag/'
+  const ref = draft.html_url?.startsWith(prefix) ? draft.html_url.slice(prefix.length) : ''
+  if (!draft.draft || (ref !== draft.tag_name && !/^untagged-[0-9a-f]{20}$/.test(ref))) {
+    throw new Error('Unexpected draft release URL: ' + draft.html_url)
+  }
+  return releasesUrl + '/download/' + ref
+}
+
 export function checkAssets(assets, baseUrl) {
   return Object.fromEntries(requiredFiles.map(name => {
     const matches = assets.filter(asset => asset.name === name)
@@ -162,7 +171,7 @@ function verifyUpdate(repo, assets, work, installer, version) {
   writeFileSync(minisig, decoded)
   execFileSync('minisign', ['-Vm', archive, '-x', minisig, '-p', join(work, 'updater.pub'), '-q'], { stdio: 'inherit' })
   checkSignedVersion(decoded, version)
-  return { url: asset.browser_download_url, signature }
+  return signature
 }
 
 function finalize(repo, sha) {
@@ -177,19 +186,23 @@ function finalize(repo, sha) {
   const draft = api([endpoint])
   verifyDraft(draft, tag, sha)
   const allAssets = list(endpoint + '/assets?per_page=100')
-  const baseUrl = process.env.GITHUB_SERVER_URL + '/' + process.env.GITHUB_REPOSITORY + '/releases/download/' + tag
-  const assets = checkAssets(allAssets, baseUrl)
+  const releasesUrl = process.env.GITHUB_SERVER_URL + '/' + process.env.GITHUB_REPOSITORY + '/releases'
+  const draftBaseUrl = draftAssetBaseUrl(draft, releasesUrl)
+  const publicBaseUrl = releasesUrl + '/download/' + tag
+  const assets = checkAssets(allAssets, draftBaseUrl)
   const work = mkdtempSync(join(tmpdir(), 'stock-fund-release-'))
   try {
     const publicKey = Buffer.from(process.env.UPDATER_PUBLIC_KEY ?? '', 'base64')
     if (!publicKey.length) throw new Error('Missing updater public key')
     writeFileSync(join(work, 'updater.pub'), publicKey)
-    const signedInstallers = Object.fromEntries(
+    const signatures = Object.fromEntries(
       [...new Set(Object.values(installerByPlatform))].map(name => [name, verifyUpdate(repo, assets, work, name, version)]),
     )
     const manifest = {
       version, notes: draft.body ?? '', pub_date: draft.created_at,
-      platforms: Object.fromEntries(Object.entries(installerByPlatform).map(([platform, name]) => [platform, signedInstallers[name]])),
+      platforms: Object.fromEntries(Object.entries(installerByPlatform).map(([platform, name]) => [platform, {
+        url: publicBaseUrl + '/' + name, signature: signatures[name],
+      }])),
     }
     const manifestPath = join(work, 'latest.json')
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
@@ -216,7 +229,7 @@ function finalize(repo, sha) {
       execFileSync('gh', ['release', 'upload', tag, manifestPath, '--repo', process.env.GITHUB_REPOSITORY], { stdio: 'inherit' })
     }
     const finalAssets = list(endpoint + '/assets?per_page=100')
-    checkUnchangedAssets(assets, checkAssets(finalAssets, baseUrl))
+    checkUnchangedAssets(assets, checkAssets(finalAssets, draftBaseUrl))
     const manifestAsset = finalAssets.find(asset => asset.name === 'latest.json')
     const manifestDigest = 'sha256:' + createHash('sha256').update(readFileSync(verifiedManifestPath)).digest('hex')
     if (manifestAsset?.state !== 'uploaded' || manifestAsset.digest !== manifestDigest) {

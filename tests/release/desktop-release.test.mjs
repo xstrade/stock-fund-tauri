@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   buildRequired, checkAssets, checkExistingFeed, checkSignedVersion, checkUnchangedAssets,
-  compareVersions, isEmptyManifestUpload, releasePlan,
+  compareVersions, draftAssetBaseUrl, isEmptyManifestUpload, releasePlan,
 } from '../../scripts/desktop-release.mjs'
 
 const latest = { tag_name: 'v0.1.3', draft: false, prerelease: false }
@@ -35,6 +35,18 @@ test('release needs both signed update packages and the macOS install image', ()
   assert.throws(() => checkAssets(assets.slice(0, -1), origin), /macos-arm64.dmg/)
   assert.throws(() => checkAssets([{ ...assets[0], size: 0 }, ...assets.slice(1)], origin), /windows-x64.exe/)
   assert.throws(() => checkAssets(assets, origin.replace('v0.1.4', 'latest')), /unexpected/)
+})
+
+test('draft asset URLs must match the exact release page GitHub reports', () => {
+  const repo = 'https://github.com/owner/repo/releases'
+  const draft = { draft: true, tag_name: 'v0.1.5', html_url: repo + '/tag/untagged-d6d584a77a78e06dad54' }
+  assert.equal(draftAssetBaseUrl(draft, repo), repo + '/download/untagged-d6d584a77a78e06dad54')
+  assert.equal(draftAssetBaseUrl({ ...draft, html_url: repo + '/tag/v0.1.5' }, repo), repo + '/download/v0.1.5')
+  for (const html_url of [repo + '/tag/v0.1.4', repo + '/tag/untagged-aa/../v0.1.5',
+    draft.html_url + '?file=1', draft.html_url.replace('/owner/repo/', '/other/repo/')]) {
+    assert.throws(() => draftAssetBaseUrl({ ...draft, html_url }, repo), /Unexpected draft release URL/)
+  }
+  assert.throws(() => draftAssetBaseUrl({ ...draft, draft: false }, repo), /Unexpected draft release URL/)
 })
 
 test('the authenticated comment must bind an exact and unambiguous version', () => {
