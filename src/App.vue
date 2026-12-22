@@ -23,7 +23,7 @@ type LegacySettings = {
 }
 
 const defaults = {
-  compact: false, pinned: false, opacity: 95,
+  compact: false, pinned: false, backgroundOpacity: 95, textOpacity: 100,
   shortcut: 'Alt+Z', previousGroupShortcut: '', nextGroupShortcut: '',
 }
 const shortcutFields = [
@@ -37,15 +37,21 @@ function isShortcutField(value: unknown): value is ShortcutField {
   return shortcutFields.some(([field]) => field === value)
 }
 
-function normalizeOpacity(value: unknown): number {
+function normalizeOpacity(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value)
-    ? Math.max(0, Math.min(100, Math.round(value))) : defaults.opacity
+    ? Math.max(0, Math.min(100, Math.round(value))) : fallback
 }
 
 function readSettings(): typeof defaults {
   try {
-    const stored: Partial<typeof defaults> | null = JSON.parse(localStorage.getItem('desktop-settings') || '{}')
-    return { ...defaults, ...stored, opacity: normalizeOpacity(stored?.opacity) }
+    const saved: (Partial<typeof defaults> & { opacity?: unknown }) | null =
+      JSON.parse(localStorage.getItem('desktop-settings') || '{}')
+    const { opacity, ...stored } = saved ?? {}
+    return {
+      ...defaults, ...stored,
+      backgroundOpacity: normalizeOpacity(stored.backgroundOpacity, normalizeOpacity(opacity, defaults.backgroundOpacity)),
+      textOpacity: normalizeOpacity(stored.textOpacity, normalizeOpacity(opacity, defaults.textOpacity)),
+    }
   } catch {
     return { ...defaults }
   }
@@ -71,6 +77,12 @@ const subscription = computed(() => rows.value.map(symbolKey).join(','))
 const panel = ref<Panel>(demo ? 'list' : 'startup')
 const listVisible = computed(() => panel.value === 'list' && !selected.value)
 const compactList = computed(() => listVisible.value && settings.value.compact)
+const marketHidden = computed(() => settings.value.backgroundOpacity === 0 && settings.value.textOpacity === 0)
+const marketAppearance = computed(() => panel.value === 'list' ? {
+  '--market-background-opacity': `${settings.value.backgroundOpacity}%`,
+  '--market-text-opacity': `${settings.value.textOpacity}%`,
+  opacity: marketHidden.value ? 0 : undefined,
+} : undefined)
 const shell = ref<HTMLElement | null>(null)
 const toolbar = ref<HTMLElement | null>(null)
 const toolbarMenu = ref<HTMLElement | null>(null)
@@ -131,10 +143,6 @@ watch([compactList, toolbar, toolbarMenu, watchlist, watchlistBody, watchlistRes
   queueWindowResize()
 }, { flush: 'post' })
 
-watch(() => panel.value === 'list' && settings.value.opacity === 0, (hidden) => {
-  if (hidden) windowAction('close').catch(report)
-}, { immediate: true })
-
 watch([lastGroupKey, groupId], ([key, id]) => {
   if (key && id != null) localStorage.setItem(key, String(id))
 })
@@ -162,12 +170,8 @@ function toggleCompact() {
 }
 
 function toggleWindowPin() {
-  return run(async () => {
-    const pinned = !settings.value.pinned
-    await windowAction('setAlwaysOnTop', pinned)
-    settings.value.pinned = pinned
-    localStorage.setItem('desktop-settings', JSON.stringify(settings.value))
-  })
+  settings.value.pinned = !settings.value.pinned
+  localStorage.setItem('desktop-settings', JSON.stringify(settings.value))
 }
 const form = ref({ account: '', password: '' })
 const query = ref('')
@@ -248,6 +252,15 @@ async function report(error: unknown) {
 
   status.value = errorMessage(error)
 }
+
+watch(() => panel.value === 'list' && marketHidden.value, (hidden) => {
+  if (hidden) windowAction('close').catch(report)
+}, { immediate: true })
+
+let pinUpdate = Promise.resolve()
+watch(() => panel.value === 'list' && settings.value.pinned, (pinned) => {
+  pinUpdate = pinUpdate.then(() => windowAction('setAlwaysOnTop', pinned)).catch(report)
+}, { immediate: true })
 
 async function run(action: () => Promise<void>) {
   if (busy.value) return
@@ -391,7 +404,7 @@ function leaveSettings() {
 function showWatchlist() {
   if (panel.value === 'startup') return
   selectedKey.value = ''
-  if (settings.value.opacity === 0 && (demo || user.value)) openSettings()
+  if (marketHidden.value && (demo || user.value)) openSettings()
   else leaveSettings()
 }
 
@@ -449,12 +462,12 @@ async function importSettings(event: Event) {
     const old: LegacySettings | null = JSON.parse(await file.text())
     if (!old?.config || typeof old.config !== 'object') throw new Error('无法识别旧版配置')
     const shortcut = old.shortcutKey?.windowShow
-    const opacity = old.config.viewTransparency
     settingsDraft.value = {
       ...settingsDraft.value,
       compact: old.config.stockView === 'simple',
       pinned: old.config.startToTop === true,
-      opacity: normalizeOpacity(opacity),
+      backgroundOpacity: normalizeOpacity(old.config.viewTransparency, defaults.backgroundOpacity),
+      textOpacity: defaults.textOpacity,
       shortcut: shortcut?.switch === false ? '' :
         typeof shortcut?.keyPad === 'string' ? shortcut.keyPad.replace(/\s*\+\s*/g, '+') : defaults.shortcut,
     }
@@ -468,7 +481,11 @@ async function importSettings(event: Event) {
 
 function saveSettings() {
   return run(async () => {
-    const next = { ...settingsDraft.value, opacity: normalizeOpacity(settingsDraft.value.opacity) }
+    const next = {
+      ...settingsDraft.value,
+      backgroundOpacity: normalizeOpacity(settingsDraft.value.backgroundOpacity, defaults.backgroundOpacity),
+      textOpacity: normalizeOpacity(settingsDraft.value.textOpacity, defaults.textOpacity),
+    }
     const assigned = new Set<string>()
     for (const [field, label] of shortcutFields) {
       const shortcut = normalizeShortcut(next[field])
@@ -478,12 +495,6 @@ function saveSettings() {
       next[field] = shortcut
     }
     await desktopCommand('set_shortcut', { shortcut: next.shortcut || null })
-    try {
-      await windowAction('setAlwaysOnTop', next.pinned)
-    } catch (error) {
-      await desktopCommand('set_shortcut', { shortcut: activeShortcuts.value.shortcut || null })
-      throw error
-    }
     settings.value = next
     localStorage.setItem('desktop-settings', JSON.stringify(settings.value))
     leaveSettings()
@@ -523,7 +534,7 @@ watch(() => rows.value.slice(0, 5).map((item) => {
 
 onMounted(async () => {
   const cleanup = await listenTray((action) => {
-    if (action === 'settings' || (action === 'show' && panel.value === 'list' && settings.value.opacity === 0)) openSettings()
+    if (action === 'settings' || (action === 'show' && panel.value === 'list' && marketHidden.value)) openSettings()
     if (action === 'watchlist' || action === 'watchlist-focused' || action === 'watchlist-toggle') {
       const input = document.activeElement
       const field = (action === 'watchlist-focused' || action === 'watchlist-toggle') && input instanceof HTMLElement && input.dataset.shortcutField
@@ -551,7 +562,6 @@ onMounted(async () => {
       else cleanup()
     }),
     desktopCommand('set_shortcut', { shortcut: activeShortcuts.value.shortcut || null }).catch(report),
-    windowAction('setAlwaysOnTop', settings.value.pinned).catch(report),
     demo ? refresh().catch(report) : run(restoreSession),
   ])
 })
@@ -583,8 +593,9 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
 </script>
 
 <template>
-  <div ref="shell" class="shell" :class="{ compact: compactList }" :style="{ opacity: panel === 'list' ? settings.opacity / 100 : 1 }">
-    <div v-if="!compactList" class="shell-glow" aria-hidden="true"></div>
+  <div ref="shell" class="shell" :class="{ compact: compactList }"
+    :data-market="panel === 'list' ? '' : undefined" :style="marketAppearance">
+    <div v-if="panel !== 'list'" class="shell-glow" aria-hidden="true"></div>
     <header ref="toolbar" class="toolbar" aria-label="应用工具栏" tabindex="0" title="右键打开菜单" @contextmenu="openToolbarMenu" @keydown="handleToolbarKeydown">
       <img class="brand-logo" :src="appLogo" alt="盯盘管家">
       <template v-if="compactList">
@@ -645,13 +656,18 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
           <p class="stealth-tip"><strong>快速隐蔽</strong><span>按 <kbd>{{ settingsDraft.shortcut || '未设置快捷键' }}</kbd> 显示或隐藏窗口；精简模式下也可按 Esc 隐藏。</span></p>
         </div>
         <label class="setting-row"><span>精简列表</span><input v-model="settingsDraft.compact" type="checkbox"></label>
-        <label class="setting-row"><span>窗口置顶</span><input v-model="settingsDraft.pinned" type="checkbox"></label>
+        <label class="setting-row"><span>行情窗口置顶</span><input v-model="settingsDraft.pinned" type="checkbox"></label>
         <div class="setting-row opacity-setting">
-          <label for="window-opacity">行情窗口不透明度</label>
-          <input id="window-opacity" v-model.number="settingsDraft.opacity" type="range" min="0" max="100">
-          <span class="opacity-value">{{ settingsDraft.opacity }}%</span>
+          <label for="background-opacity">背景不透明度</label>
+          <input id="background-opacity" v-model.number="settingsDraft.backgroundOpacity" type="range" min="0" max="100">
+          <span class="opacity-value">{{ settingsDraft.backgroundOpacity }}%</span>
         </div>
-        <p v-if="settingsDraft.opacity === 0" class="muted">设为 0% 后行情窗口会隐藏。可从托盘打开设置恢复。</p>
+        <div class="setting-row opacity-setting">
+          <label for="text-opacity">文字不透明度</label>
+          <input id="text-opacity" v-model.number="settingsDraft.textOpacity" type="range" min="0" max="100">
+          <span class="opacity-value">{{ settingsDraft.textOpacity }}%</span>
+        </div>
+        <p v-if="settingsDraft.backgroundOpacity === 0 && settingsDraft.textOpacity === 0" class="muted">两项均为 0% 时行情窗口会隐藏。可从托盘打开设置恢复。</p>
         <div class="tray-icon-settings">
           <label class="setting-row">
             <span>菜单栏图标</span>
@@ -803,6 +819,10 @@ ul { margin: 0; padding: 0; list-style: none; }
   overflow: hidden;
   background:
     linear-gradient(180deg, rgb(236, 242, 248), rgb(247, 249, 252));
+}
+.shell[data-market] {
+  background: rgb(255 255 255 / var(--market-background-opacity));
+  -webkit-text-fill-color: color-mix(in srgb, currentColor var(--market-text-opacity), transparent);
 }
 .shell-glow {
   pointer-events: none;
@@ -1056,9 +1076,11 @@ ul { margin: 0; padding: 0; list-style: none; }
 .compact {
   --compact-text: #bdbdbd;
   padding: 0 4px 4px;
-  background: #202b38;
   color: var(--compact-text);
-  text-shadow: 0 1px 1px rgb(0 0 0 / 62%);
+}
+.shell.compact[data-market] {
+  background: rgb(0 0 0 / var(--market-background-opacity));
+  text-shadow: 0 1px 1px color-mix(in srgb, rgb(0 0 0 / 62%) var(--market-text-opacity), transparent);
 }
 .compact .toolbar {
   flex: 0 0 34px;
@@ -1363,6 +1385,28 @@ ul { margin: 0; padding: 0; list-style: none; }
   -webkit-backdrop-filter: blur(12px);
 }
 .settings-actions button { min-width: 82px; min-height: 34px; }
+.shell[data-market] :is(.toolbar, .quote-table, .empty, .results, .layout-button, .group-select, .search input) {
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+.shell[data-market] :is(.notice, .mode, .update-notice, .empty-action, .results button, .search-submit) {
+  background: color-mix(in srgb, var(--accent-soft) var(--market-background-opacity), transparent);
+}
+.shell[data-market] .quote-change.up {
+  background: color-mix(in srgb, var(--up-soft) var(--market-background-opacity), transparent);
+}
+.shell[data-market] .quote-change.down {
+  background: color-mix(in srgb, var(--down-soft) var(--market-background-opacity), transparent);
+}
+.shell[data-market] .toolbar-menu,
+.shell.compact[data-market] .search-results .results {
+  background: rgb(37 40 45 / var(--market-background-opacity));
+}
+.shell.compact[data-market] .compact-search input {
+  background: color-mix(in srgb, rgb(20 22 25 / 50%) var(--market-background-opacity), transparent);
+}
+.shell.compact[data-market] .quote-change { background: transparent; }
 .primary {
   background: linear-gradient(180deg, #256891, var(--accent));
   border-color: transparent;

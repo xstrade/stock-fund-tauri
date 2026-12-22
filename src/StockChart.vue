@@ -173,7 +173,7 @@ onUnmounted(() => stop?.())
   font-variant-numeric: tabular-nums;
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: rgba(255, 255, 255, 0.72);
+  background: transparent;
 }
 .chart-metrics dl {
   display: grid;
@@ -193,7 +193,7 @@ onUnmounted(() => stop?.())
   gap: 3px;
   padding: 3px;
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.7);
+  background: transparent;
   border: 1px solid var(--line);
   box-shadow: var(--shadow-sm);
 }
@@ -214,14 +214,14 @@ onUnmounted(() => stop?.())
   border-color: transparent;
 }
 .periods button[aria-pressed=true] {
-  background: linear-gradient(180deg, #256891, var(--accent));
-  color: #fff;
-  box-shadow: 0 4px 10px rgba(31, 95, 139, 0.2);
+  background: color-mix(in srgb, var(--accent-soft) var(--market-background-opacity), transparent);
+  color: var(--accent-deep);
+  font-weight: 650;
 }
 .chart-status {
   padding: 6px 9px;
   color: var(--accent-deep);
-  background: linear-gradient(180deg, #eef5fb, #e8f0f8);
+  background: color-mix(in srgb, var(--accent-soft) var(--market-background-opacity), transparent);
   border: 1px solid rgba(31, 95, 139, 0.12);
   border-radius: 8px;
 }
@@ -232,7 +232,7 @@ onUnmounted(() => stop?.())
   border: 1px solid var(--line);
   border-radius: var(--radius);
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.72);
+  background: transparent;
   box-shadow: var(--shadow-sm);
 }
 .chart-canvas { position: absolute; inset: 0; }
