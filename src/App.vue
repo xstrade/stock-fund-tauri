@@ -4,7 +4,7 @@ import {
   PhArrowLineUp, PhCaretDown, PhChartLineUp, PhDotsSix, PhGearSix,
   PhKeyReturn, PhMagnifyingGlass, PhPushPin, PhTrash, PhX,
 } from '@phosphor-icons/vue'
-import { desktopCommand, isTauri, listenTray, setWindowLayout, windowAction } from './desktop'
+import { desktopCommand, fitWindowHeight, isTauri, listenTray, listenWindowMoved, setWindowLayout, windowAction } from './desktop'
 import { normalizeShortcut, shortcutFromEvent } from './shortcuts'
 import { useTrayIcon } from './trayIcon'
 import WatchlistSparkline from './WatchlistSparkline.vue'
@@ -37,10 +37,9 @@ function isShortcutField(value: unknown): value is ShortcutField {
   return shortcutFields.some(([field]) => field === value)
 }
 
-const minimumOpacity = 20
 function normalizeOpacity(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value)
-    ? Math.max(minimumOpacity, Math.min(100, Math.round(value))) : defaults.opacity
+    ? Math.max(0, Math.min(100, Math.round(value))) : defaults.opacity
 }
 
 function readSettings(): typeof defaults {
@@ -72,7 +71,13 @@ const subscription = computed(() => rows.value.map(symbolKey).join(','))
 const panel = ref<Panel>(demo ? 'list' : 'startup')
 const listVisible = computed(() => panel.value === 'list' && !selected.value)
 const compactList = computed(() => listVisible.value && settings.value.compact)
+const shell = ref<HTMLElement | null>(null)
+const toolbar = ref<HTMLElement | null>(null)
+const toolbarMenu = ref<HTMLElement | null>(null)
+const content = ref<HTMLElement | null>(null)
 const watchlist = ref<HTMLElement | null>(null)
+const watchlistBody = ref<HTMLElement | null>(null)
+const watchlistResults = ref<HTMLElement | null>(null)
 const watchlistScope = computed(() => demo ? 'watchlist:demo' : user.value
   ? `watchlist:${sessionScope}:${user.value.accountId}`
   : null)
@@ -82,13 +87,52 @@ const scrollKey = computed(() => watchlistScope.value && groupId.value != null
   : null)
 let alive = true
 let pendingResize = Promise.resolve()
+let resizeQueued = false
+let appliedCompact: boolean | undefined
+let fittedList = false
 
-watch(compactList, (compact) => {
+function queueWindowResize() {
+  if (!isTauri() || resizeQueued) return
+  resizeQueued = true
   pendingResize = pendingResize.then(async () => {
-    if (alive && compact === compactList.value) {
+    resizeQueued = false
+    if (!alive) return
+    const compact = compactList.value
+    const list = watchlist.value
+    const layoutChanged = appliedCompact !== compact
+    if (!list && !fittedList && !layoutChanged) return
+    if (layoutChanged) {
+      appliedCompact = undefined
       await setWindowLayout(compact)
     }
-  }).catch(report)
+    if (!alive || compact !== compactList.value || list !== watchlist.value) return
+    const body = watchlistBody.value
+    let listHeight: number | undefined
+    if (list && body && content.value && shell.value) {
+      const bottomPadding = parseFloat(getComputedStyle(shell.value).paddingBottom)
+      listHeight = content.value.offsetTop + list.offsetTop + body.scrollHeight + bottomPadding
+      if (toolbar.value && toolbarMenu.value) {
+        listHeight = Math.max(listHeight, toolbar.value.offsetHeight + toolbarMenu.value.offsetHeight)
+      }
+    }
+    await fitWindowHeight(compact, listHeight, layoutChanged)
+    appliedCompact = compact
+    fittedList = Boolean(list)
+  }).catch(error => console.warn('无法调整行情窗口高度', error))
+}
+
+watch([compactList, toolbar, toolbarMenu, watchlist, watchlistBody, watchlistResults], ([, ...elements], _, onCleanup) => {
+  if (!isTauri()) return
+  const observer = new ResizeObserver(queueWindowResize)
+  for (const element of elements) {
+    if (element) observer.observe(element)
+  }
+  onCleanup(() => observer.disconnect())
+  queueWindowResize()
+}, { flush: 'post' })
+
+watch(() => panel.value === 'list' && settings.value.opacity === 0, (hidden) => {
+  if (hidden) windowAction('close').catch(report)
 }, { immediate: true })
 
 watch([lastGroupKey, groupId], ([key, id]) => {
@@ -100,6 +144,7 @@ watch([watchlist, scrollKey], async ([list, key], _, onCleanup) => {
   const savedTop = Number(localStorage.getItem(key)) || 0
   let active = true
   onCleanup(() => { active = false })
+  queueWindowResize()
   await pendingResize
   if (active) list.scrollTop = savedTop
 }, { flush: 'post' })
@@ -131,8 +176,6 @@ const searchInput = ref<HTMLInputElement | null>(null)
 const searchButton = ref<HTMLButtonElement | null>(null)
 const compactSearchInput = ref<HTMLInputElement | null>(null)
 const compactSearchButton = ref<HTMLButtonElement | null>(null)
-const toolbar = ref<HTMLElement | null>(null)
-const toolbarMenu = ref<HTMLElement | null>(null)
 const toolbarMenuPosition = ref<number | null>(null)
 let toolbarMenuOrigin: HTMLElement | null = null
 
@@ -189,6 +232,7 @@ const status = ref('')
 const quoteStatus = ref('')
 const busy = ref(false)
 let unlisten: (() => void) | undefined
+let unlistenMoved: (() => void) | undefined
 
 function expired(error: unknown) {
   const code = (error as { code?: unknown } | null)?.code
@@ -347,7 +391,8 @@ function leaveSettings() {
 function showWatchlist() {
   if (panel.value === 'startup') return
   selectedKey.value = ''
-  leaveSettings()
+  if (settings.value.opacity === 0 && (demo || user.value)) openSettings()
+  else leaveSettings()
 }
 
 function recordShortcut(event: KeyboardEvent, field: ShortcutField) {
@@ -478,7 +523,7 @@ watch(() => rows.value.slice(0, 5).map((item) => {
 
 onMounted(async () => {
   const cleanup = await listenTray((action) => {
-    if (action === 'settings') openSettings()
+    if (action === 'settings' || (action === 'show' && panel.value === 'list' && settings.value.opacity === 0)) openSettings()
     if (action === 'watchlist' || action === 'watchlist-focused' || action === 'watchlist-toggle') {
       const input = document.activeElement
       const field = (action === 'watchlist-focused' || action === 'watchlist-toggle') && input instanceof HTMLElement && input.dataset.shortcutField
@@ -501,6 +546,10 @@ onMounted(async () => {
   window.addEventListener('pointerdown', dismissToolbarMenuOutside)
   window.addEventListener('focusin', dismissToolbarMenuOutside)
   await Promise.allSettled([
+    listenWindowMoved(queueWindowResize).then(cleanup => {
+      if (alive) unlistenMoved = cleanup
+      else cleanup()
+    }),
     desktopCommand('set_shortcut', { shortcut: activeShortcuts.value.shortcut || null }).catch(report),
     windowAction('setAlwaysOnTop', settings.value.pinned).catch(report),
     demo ? refresh().catch(report) : run(restoreSession),
@@ -513,6 +562,7 @@ function refreshOnFocus() {
 onUnmounted(() => {
   alive = false
   unlisten?.()
+  unlistenMoved?.()
   window.removeEventListener('focus', refreshOnFocus)
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('pointerdown', dismissToolbarMenuOutside)
@@ -533,7 +583,7 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
 </script>
 
 <template>
-  <div class="shell" :class="{ compact: compactList }" :style="{ opacity: panel === 'list' ? settings.opacity / 100 : 1 }">
+  <div ref="shell" class="shell" :class="{ compact: compactList }" :style="{ opacity: panel === 'list' ? settings.opacity / 100 : 1 }">
     <div v-if="!compactList" class="shell-glow" aria-hidden="true"></div>
     <header ref="toolbar" class="toolbar" aria-label="应用工具栏" tabindex="0" title="右键打开菜单" @contextmenu="openToolbarMenu" @keydown="handleToolbarKeydown">
       <img class="brand-logo" :src="appLogo" alt="盯盘管家">
@@ -576,7 +626,7 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
       </div>
     </header>
 
-    <main class="content">
+    <main ref="content" class="content">
       <UpdatePanel :visible="panel === 'settings'" :show-notice="panel !== 'startup'" @open-settings="openSettings" />
       <p v-if="status" class="notice" role="status">{{ status }}</p>
       <p v-if="panel === 'startup'" class="notice panel-enter" role="status">正在恢复会话…</p>
@@ -598,9 +648,10 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
         <label class="setting-row"><span>窗口置顶</span><input v-model="settingsDraft.pinned" type="checkbox"></label>
         <div class="setting-row opacity-setting">
           <label for="window-opacity">行情窗口不透明度</label>
-          <input id="window-opacity" v-model.number="settingsDraft.opacity" type="range" :min="minimumOpacity" max="100">
+          <input id="window-opacity" v-model.number="settingsDraft.opacity" type="range" min="0" max="100">
           <span class="opacity-value">{{ settingsDraft.opacity }}%</span>
         </div>
+        <p v-if="settingsDraft.opacity === 0" class="muted">设为 0% 后行情窗口会隐藏。可从托盘打开设置恢复。</p>
         <div class="tray-icon-settings">
           <label class="setting-row">
             <span>菜单栏图标</span>
@@ -627,48 +678,50 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
       </form>
       <StockChart v-else-if="selected" :stock="selected" :initial-period="settings.compact ? 'intraday' : '1d'" @close="selectedKey = ''" />
       <section v-else ref="watchlist" class="watchlist" @scroll.passive="saveListScroll">
-        <form v-if="group && !compactList" v-show="searchVisible" class="search panel-enter" role="search" @submit.prevent="search" @keydown.esc.prevent="toggleSearch">
-          <div class="search-field">
-            <PhMagnifyingGlass :size="16" aria-hidden="true" />
-            <input ref="searchInput" v-model="query" aria-label="股票名称或代码" placeholder="输入股票名称或代码" autocomplete="off">
-            <button v-if="query" type="button" class="search-clear" aria-label="清空搜索" title="清空搜索" @click="query = ''; results = []; searchInput?.focus()"><PhX :size="14" aria-hidden="true" /></button>
-            <kbd v-else aria-hidden="true"><PhKeyReturn :size="14" /></kbd>
+        <div ref="watchlistBody" class="watchlist-body">
+          <form v-if="group && !compactList" v-show="searchVisible" class="search panel-enter" role="search" @submit.prevent="search" @keydown.esc.prevent="toggleSearch">
+            <div class="search-field">
+              <PhMagnifyingGlass :size="16" aria-hidden="true" />
+              <input ref="searchInput" v-model="query" aria-label="股票名称或代码" placeholder="输入股票名称或代码" autocomplete="off">
+              <button v-if="query" type="button" class="search-clear" aria-label="清空搜索" title="清空搜索" @click="query = ''; results = []; searchInput?.focus()"><PhX :size="14" aria-hidden="true" /></button>
+              <kbd v-else aria-hidden="true"><PhKeyReturn :size="14" /></kbd>
+            </div>
+            <button class="search-submit" :disabled="busy || !query.trim()">{{ busy ? '搜索中…' : '搜索' }}</button>
+          </form>
+          <div v-if="searchVisible && results.length" class="search-results">
+            <ul ref="watchlistResults" class="surface results panel-enter">
+              <li v-for="item in results" :key="symbolKey(item)">
+                <span class="result-name">{{ item.info_name }} <small>{{ item.info_code }}</small></span>
+                <button :disabled="busy || isWatched(item)" @click="modify('add', item)">{{ isWatched(item) ? '已添加' : '添加' }}</button>
+              </li>
+            </ul>
           </div>
-          <button class="search-submit" :disabled="busy || !query.trim()">{{ busy ? '搜索中…' : '搜索' }}</button>
-        </form>
-        <div v-if="searchVisible && results.length" class="search-results">
-          <ul class="surface results panel-enter">
-            <li v-for="item in results" :key="symbolKey(item)">
-              <span class="result-name">{{ item.info_name }} <small>{{ item.info_code }}</small></span>
-              <button :disabled="busy || isWatched(item)" @click="modify('add', item)">{{ isWatched(item) ? '已添加' : '添加' }}</button>
-            </li>
-          </ul>
-        </div>
-        <p v-if="quoteStatus" class="notice" role="status">{{ quoteStatus }}</p>
-        <div v-if="!rows.length" class="surface empty panel-enter">
-          <PhChartLineUp :size="36" weight="duotone" aria-hidden="true" />
-          <strong>暂无自选股票</strong>
-          <p>搜索名称或代码，添加后在这里查看行情。</p>
-          <button v-if="group && !searchVisible" type="button" class="empty-action" @click="toggleSearch">添加自选</button>
-        </div>
-        <div v-else class="surface quote-table">
-          <ul class="quotes">
-            <li v-for="(row, index) in rows" :key="symbolKey(row)" class="quote-row">
-              <button class="stock" @click="selectedKey = symbolKey(row)">
-                <span class="stock-name" :title="compactList ? row.info_name : undefined">{{ row.info_name }}</span>
-                <small v-if="!compactList">{{ row.info_code }}</small>
-              </button>
-              <WatchlistSparkline v-if="!compactList" :row="row" :user="user" :group-id="groupId" />
-              <div class="quote-values">
-                <span class="quote-price">{{ formatPrice(row.price) }}</span>
-                <span class="quote-change" :class="{ down: Number(row.zdf) < 0, up: Number(row.zdf) > 0 }">{{ formatChange(row.zdf) }}</span>
-              </div>
-              <div v-if="!compactList" class="quote-actions">
-                <button :disabled="busy || index === 0" aria-label="置顶" title="置顶" @click="modify('pin', row)"><PhArrowLineUp aria-hidden="true" /></button>
-                <button class="remove" :disabled="busy" aria-label="删除" title="删除" @click="modify('delete', row)"><PhTrash aria-hidden="true" /></button>
-              </div>
-            </li>
-          </ul>
+          <p v-if="quoteStatus" class="notice" role="status">{{ quoteStatus }}</p>
+          <div v-if="!rows.length" class="surface empty panel-enter">
+            <PhChartLineUp :size="36" weight="duotone" aria-hidden="true" />
+            <strong>暂无自选股票</strong>
+            <p>搜索名称或代码，添加后在这里查看行情。</p>
+            <button v-if="group && !searchVisible" type="button" class="empty-action" @click="toggleSearch">添加自选</button>
+          </div>
+          <div v-else class="surface quote-table">
+            <ul class="quotes">
+              <li v-for="(row, index) in rows" :key="symbolKey(row)" class="quote-row">
+                <button class="stock" @click="selectedKey = symbolKey(row)">
+                  <span class="stock-name" :title="compactList ? row.info_name : undefined">{{ row.info_name }}</span>
+                  <small v-if="!compactList">{{ row.info_code }}</small>
+                </button>
+                <WatchlistSparkline v-if="!compactList" :row="row" :user="user" :group-id="groupId" />
+                <div class="quote-values">
+                  <span class="quote-price">{{ formatPrice(row.price) }}</span>
+                  <span class="quote-change" :class="{ down: Number(row.zdf) < 0, up: Number(row.zdf) > 0 }">{{ formatChange(row.zdf) }}</span>
+                </div>
+                <div v-if="!compactList" class="quote-actions">
+                  <button :disabled="busy || index === 0" aria-label="置顶" title="置顶" @click="modify('pin', row)"><PhArrowLineUp aria-hidden="true" /></button>
+                  <button class="remove" :disabled="busy" aria-label="删除" title="删除" @click="modify('delete', row)"><PhTrash aria-hidden="true" /></button>
+                </div>
+              </li>
+            </ul>
+          </div>
         </div>
       </section>
     </main>
@@ -812,6 +865,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   background: rgba(255, 255, 255, 0.8);
 }
 .watchlist { flex: 1; min-width: 0; min-height: 0; overflow: auto; }
+.watchlist-body { display: flow-root; }
 .layout-button {
   white-space: nowrap;
   font-size: 11px;
@@ -901,7 +955,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   border-radius: 8px;
   overflow-wrap: anywhere;
 }
-.watchlist > .notice { margin: 6px 10px; }
+.watchlist-body > .notice { margin: 6px 10px; }
 .empty {
   min-height: 218px;
   padding: 30px 20px;
@@ -919,6 +973,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .empty-action:enabled:hover { background: rgba(31, 95, 139, 0.16); border-color: transparent; }
 .quote-table {
   margin-top: 6px;
+  margin-inline: 4px;
   overflow: hidden;
   border-color: rgba(26, 35, 48, 0.08);
   border-radius: 12px;
@@ -932,7 +987,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   align-items: center;
   gap: 9px;
   min-height: 62px;
-  padding: 9px 10px 9px 12px;
+  padding: 9px 4px;
   transition: background .18s var(--ease), box-shadow .18s var(--ease);
 }
 .quote-row + .quote-row { border-top: 1px solid var(--line); }
@@ -1000,7 +1055,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .quote-actions .remove:enabled:hover { color: var(--up); background: var(--up-soft); }
 .compact {
   --compact-text: #bdbdbd;
-  padding: 0 16px 36px 12px;
+  padding: 0 4px 4px;
   background: #202b38;
   color: var(--compact-text);
   text-shadow: 0 1px 1px rgb(0 0 0 / 62%);
@@ -1008,7 +1063,6 @@ ul { margin: 0; padding: 0; list-style: none; }
 .compact .toolbar {
   flex: 0 0 34px;
   min-height: 34px;
-  margin-inline: -7px;
   padding: 0 2px;
   gap: 2px;
   border-color: rgb(255 255 255 / 10%);
@@ -1137,7 +1191,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .compact .quote-row {
   grid-template-columns: minmax(0, 1fr) auto;
   min-height: 23px;
-  padding: 0 8px;
+  padding: 0;
   border: 0;
 }
 .compact .quote-row:hover { background: rgb(255 255 255 / 8%); }

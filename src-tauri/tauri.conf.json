@@ -20,6 +20,7 @@
         "minWidth": 290,
         "minHeight": 260,
         "decorations": true,
+        "skipTaskbar": true,
         "transparent": true,
         "backgroundThrottling": "disabled"
       }

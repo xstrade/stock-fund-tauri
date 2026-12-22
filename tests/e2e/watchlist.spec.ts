@@ -20,6 +20,44 @@ async function exitCompactFromToolbar(page: import('@playwright/test').Page) {
   await expect(page.locator('.shell')).not.toHaveClass('shell compact')
 }
 
+async function mockDesktop(page: import('@playwright/test').Page, commandHandler: string) {
+  await page.route(url => new URL(url).pathname === '/', async route => {
+    const response = await route.fetch()
+    const html = (await response.text()).replace(
+      '<script type="module" src="/src/main.ts"></script>',
+      `<script type="module">
+        import { mockIPC, mockWindows } from '/node_modules/@tauri-apps/api/mocks.js'
+        mockWindows('main')
+        window.isTauri = true
+        let inner = { width: 780, height: 1020 }
+        let decorations = true
+        let monitorHeight = 1000
+        const monitor = () => {
+          const size = { width: 1600, height: monitorHeight }
+          const position = { x: 0, y: 0 }
+          return { size, position, scaleFactor: 2, workArea: { size, position } }
+        }
+        mockIPC((command, args) => {
+          if (command === 'plugin:window|inner_size') return inner
+          if (command === 'plugin:window|outer_size') return { ...inner, height: inner.height + (decorations ? 48 : 0) }
+          if (command === 'plugin:window|scale_factor') return 2
+          if (command === 'plugin:window|current_monitor') return monitor()
+          if (command === 'plugin:window|set_decorations') decorations = args.value
+          if (command === 'plugin:window|set_size') {
+            const { width, height } = args.value.toJSON().Logical
+            inner = { width: width * 2, height: height * 2 }
+          }
+          ${commandHandler}
+          return null
+        }, { shouldMockEvents: true })
+      </script>
+      <script type="module" src="/src/main.ts"></script>`,
+    )
+    await route.fulfill({ response, body: html })
+  })
+  await page.reload()
+}
+
 test('切换分组并搜索、添加、置顶、删除，重启页面后保留结果', async ({ page }) => {
   await page.getByRole('combobox', { name: '分组' }).selectOption({ label: '基金' })
   const search = page.getByRole('textbox', { name: '股票名称或代码' })
@@ -195,7 +233,7 @@ test('精简模式从原分组打开分时，返回和重启后恢复滚动位�
     const { loadGroups, saveDemoGroups } = await import(marketModulePath)
     const groups = await loadGroups()
     const fund = groups[1].position[0]
-    groups[1].position = Array.from({ length: 20 }, (_, index) => ({
+    groups[1].position = Array.from({ length: 24 }, (_, index) => ({
       ...fund,
       info_code: String(510300 + index),
       info_name: `示例基金 ${index + 1}`,
@@ -354,31 +392,18 @@ test('重复快捷键提示冲突且不覆盖已保存的设置', async ({ page 
 })
 
 test('模拟 Tauri 快捷键注册失败并通过托盘事件返回自选', async ({ page }) => {
-  await page.route(url => new URL(url).pathname === '/', async route => {
-    const response = await route.fetch()
-    const html = (await response.text()).replace(
-      '<script type="module" src="/src/main.ts"></script>',
-      `<script type="module">
-        import { mockIPC, mockWindows } from '/node_modules/@tauri-apps/api/mocks.js'
-        mockWindows('main')
-        window.isTauri = true
-        window.__shortcutBridge = { active: null, attempts: [] }
-        window.__windowActions = []
-        mockIPC((command, args) => {
-          if (command === 'plugin:window|close') window.__windowActions.push(command)
-          if (command === 'set_shortcut') {
-            window.__shortcutBridge.attempts.push(args.shortcut)
-            if (args.shortcut === 'Alt+W') throw new Error('快捷键已被占用')
-            window.__shortcutBridge.active = args.shortcut
-          }
-          return null
-        }, { shouldMockEvents: true })
-      </script>
-      <script type="module" src="/src/main.ts"></script>`,
-    )
-    await route.fulfill({ response, body: html })
+  await page.addInitScript(() => {
+    window.__shortcutBridge = { active: null, attempts: [] }
+    window.__windowActions = []
   })
-  await page.reload()
+  await mockDesktop(page, `
+    if (command === 'plugin:window|close') window.__windowActions.push(command)
+    if (command === 'set_shortcut') {
+      window.__shortcutBridge.attempts.push(args.shortcut)
+      if (args.shortcut === 'Alt+W') throw new Error('快捷键已被占用')
+      window.__shortcutBridge.active = args.shortcut
+    }
+  `)
   await openSettingsFromToolbar(page)
   await page.getByLabel('唤出自选页面').fill('Alt+Q')
   await page.getByRole('button', { name: '保存设置' }).click()
@@ -428,29 +453,42 @@ test('模拟 Tauri 快捷键注册失败并通过托盘事件返回自选', asyn
   await emitWatchlist('watchlist-toggle')
   await expect(previousGroupShortcut).toHaveValue('Alt+Q')
   expect(await page.evaluate(() => window.__windowActions)).toHaveLength(2)
+
+  await previousGroupShortcut.fill('')
+  await page.getByLabel('行情窗口不透明度').fill('0')
+  await page.getByRole('button', { name: '保存设置' }).click()
+  await expect(page.locator('.shell')).toHaveCSS('opacity', '0')
+  await expect.poll(() => page.evaluate(() => window.__windowActions)).toHaveLength(3)
+  await emitWatchlist('show')
+  await expect(page.getByRole('heading', { name: '应用设置' })).toBeVisible()
+  await expect(page.locator('.shell')).toHaveCSS('opacity', '1')
+  await page.getByRole('button', { name: '取消' }).click()
+  await expect.poll(() => page.evaluate(() => window.__windowActions)).toHaveLength(4)
+  await emitWatchlist('watchlist')
+  await expect(page.getByLabel('行情窗口不透明度')).toHaveValue('0')
 })
 
 
-test('行情不透明度仅在保存后应用，设置页始终不透明并可从最低值恢复', async ({ page }) => {
+test('行情不透明度允许低于 20%，仅在保存后应用', async ({ page }) => {
   const shell = page.locator('.shell')
   await openSettingsFromToolbar(page)
   const slider = page.getByLabel('行情窗口不透明度')
-  await expect(slider).toHaveAttribute('min', '20')
-  await slider.fill('20')
+  await expect(slider).toHaveAttribute('min', '0')
+  await slider.fill('5')
   await expect(shell).toHaveCSS('opacity', '1')
   await page.getByRole('button', { name: '取消' }).click()
   await expect(shell).toHaveCSS('opacity', '0.95')
   await openSettingsFromToolbar(page)
   await expect(slider).toHaveValue('95')
-  await slider.fill('20')
+  await slider.fill('5')
   await page.getByRole('button', { name: '保存设置' }).click()
-  await expect(shell).toHaveCSS('opacity', '0.2')
+  await expect(shell).toHaveCSS('opacity', '0.05')
   await expect(page.getByRole('button', { name: /示例沪市/ })).toBeVisible()
   await page.reload()
-  await expect(shell).toHaveCSS('opacity', '0.2')
+  await expect(shell).toHaveCSS('opacity', '0.05')
   await openSettingsFromToolbar(page)
   await expect(shell).toHaveCSS('opacity', '1')
-  await expect(slider).toHaveValue('20')
+  await expect(slider).toHaveValue('5')
   await slider.fill('100')
   await page.getByRole('button', { name: '保存设置' }).click()
   await expect(shell).toHaveCSS('opacity', '1')
@@ -468,8 +506,8 @@ test('行情不透明度仅在保存后应用，设置页始终不透明并可�
   await expect(shell).toHaveCSS('opacity', '0.6')
 })
 
-test('旧设置中的零或异常不透明度不会让行情窗口无法恢复', async ({ page }) => {
-  for (const [value, expected] of [[0, '0.2'], [-20, '0.2'], [null, '0.95']] as const) {
+test('不透明度保留 0%，并规范化越界设置', async ({ page }) => {
+  for (const [value, expected] of [[0, '0'], [-20, '0'], [120, '1'], [null, '0.95']] as const) {
     await page.evaluate(value => localStorage.setItem('desktop-settings', JSON.stringify({ opacity: value })), value)
     await page.reload()
     await expect(page.locator('.shell')).toHaveCSS('opacity', expected)
@@ -477,4 +515,48 @@ test('旧设置中的零或异常不透明度不会让行情窗口无法恢复',
     await expect(page.locator('.shell')).toHaveCSS('opacity', '1')
     await page.getByRole('button', { name: '取消' }).click()
   }
+})
+
+test('自选窗口随分组和屏幕调整高度，列表左右各留 4px', async ({ page }) => {
+  await page.evaluate(async () => {
+    const marketModulePath: string = '/src/market.ts'
+    const { loadGroups, saveDemoGroups } = await import(marketModulePath)
+    const groups = await loadGroups()
+    groups[0].position = groups[0].position.slice(0, 1)
+    groups[1].position = Array.from({ length: 30 }, (_, index) => ({
+      ...groups[1].position[0], info_code: String(510300 + index),
+    }))
+    saveDemoGroups(groups)
+  })
+  await mockDesktop(page, `
+    if (command === 'resize_test_monitor') monitorHeight = args.height
+    if (command === 'plugin:window|set_size') document.body.dataset.windowHeight = inner.height / 2
+  `)
+  const height = () => page.locator('body').getAttribute('data-window-height')
+  await expect.poll(async () => Number(await height())).toBeGreaterThan(100)
+  await expect.poll(async () => Number(await height())).toBeLessThan(150)
+  const table = page.locator('.quote-table')
+  await expect(table).toHaveCSS('margin-left', '4px')
+  await expect(table).toHaveCSS('margin-right', '4px')
+
+  const group = page.getByRole('combobox', { name: '分组' })
+  await group.selectOption({ label: '基金' })
+  await expect.poll(height).toBe('326')
+  await page.getByRole('button', { name: '精简模式' }).click()
+  await expect.poll(height).toBe('350')
+  await expect(page.locator('.shell')).toHaveCSS('padding-left', '4px')
+  await expect(page.locator('.shell')).toHaveCSS('padding-right', '4px')
+  await page.evaluate(async () => {
+    const corePath: string = '/node_modules/@tauri-apps/api/core.js'
+    const eventPath: string = '/node_modules/@tauri-apps/api/event.js'
+    const { invoke } = await import(corePath)
+    const { emit, TauriEvent } = await import(eventPath)
+    await invoke('resize_test_monitor', { height: 800 })
+    await emit(TauriEvent.WINDOW_MOVED, { x: 200, y: 0 })
+  })
+  await expect.poll(height).toBe('280')
+  await page.setViewportSize({ width: 230, height: 280 })
+  await expect.poll(() => page.locator('.watchlist').evaluate(list => list.scrollHeight > list.clientHeight)).toBe(true)
+  await group.selectOption({ label: '我的自选' })
+  await expect.poll(height).toBe('80')
 })

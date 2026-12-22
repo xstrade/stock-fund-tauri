@@ -44,8 +44,6 @@ fn set_tray_icon(app: AppHandle, rgba: Option<Vec<u8>>) -> Result<(), String> {
     };
     let tray = app.tray_by_id("quotes").ok_or("托盘尚未初始化")?;
     tray.set_icon_with_as_template(Some(icon), is_default)
-        .map_err(|error| error.to_string())?;
-    tray.set_title(is_default.then_some("管家"))
         .map_err(|error| error.to_string())
 }
 
@@ -182,6 +180,9 @@ fn main() {
             updater::restart_after_update
         ])
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
                 if let Err(error) = hide_windows_caption(&window) {
@@ -197,7 +198,6 @@ fn main() {
             TrayIconBuilder::with_id("quotes")
                 .icon(Image::from_bytes(DEFAULT_TRAY_ICON)?)
                 .icon_as_template(true)
-                .title("管家")
                 .tooltip("盯盘管家")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -208,15 +208,16 @@ fn main() {
                         ..
                     } = event
                     {
-                        show_main(tray.app_handle());
+                        let app = tray.app_handle();
+                        show_main(app);
+                        let _ = app.emit_to("main", "tray-action", "show");
                     }
                 })
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "quit" => app.exit(0),
-                    "show" => show_main(app),
-                    "settings" | "login" => {
+                    "show" | "settings" | "login" => {
                         show_main(app);
-                        let _ = app.emit("tray-action", event.id().as_ref());
+                        let _ = app.emit_to("main", "tray-action", event.id().as_ref());
                     }
                     _ => {}
                 })

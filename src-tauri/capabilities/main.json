@@ -7,9 +7,9 @@
     "core:window:allow-minimize",
     "core:window:allow-set-always-on-top",
     "core:window:allow-set-decorations",
-    "core:window:allow-set-min-size",
     "core:window:allow-set-shadow",
     "core:window:allow-set-size",
+    "core:window:allow-set-size-constraints",
     "core:window:allow-start-dragging",
     {
       "identifier": "http:default",
