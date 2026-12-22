@@ -81,6 +81,59 @@ fn set_shortcut(
     Ok(())
 }
 
+// Keep the actual window title for task switching while suppressing its drawing
+// in the native Windows caption. The native window buttons remain untouched.
+#[cfg(windows)]
+fn hide_windows_caption(window: &tauri::WebviewWindow) -> Result<(), String> {
+    #[repr(C)]
+    struct Options {
+        flags: u32,
+        mask: u32,
+    }
+    #[link(name = "uxtheme")]
+    extern "system" {
+        fn SetWindowThemeAttribute(
+            hwnd: *mut std::ffi::c_void,
+            kind: u32,
+            options: *const Options,
+            size: u32,
+        ) -> i32;
+    }
+    const WTA_NONCLIENT: u32 = 1;
+    const NO_CAPTION_OR_ICON: u32 = 0x1 | 0x2;
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+    let options = Options {
+        flags: NO_CAPTION_OR_ICON,
+        mask: NO_CAPTION_OR_ICON,
+    };
+    let result = unsafe {
+        SetWindowThemeAttribute(
+            hwnd.0 as *mut _,
+            WTA_NONCLIENT,
+            &options,
+            std::mem::size_of::<Options>() as u32,
+        )
+    };
+    if result < 0 {
+        Err(format!("无法隐藏窗口标题（0x{:08x}）", result as u32))
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn hide_window_caption(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        hide_windows_caption(&window)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Ok(())
+    }
+}
+
 #[tauri::command]
 fn open_chart_credit(app: AppHandle) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
@@ -119,6 +172,7 @@ fn main() {
             set_tray_icon,
             set_shortcut,
             open_chart_credit,
+            hide_window_caption,
             session::load_session,
             session::save_session,
             session::clear_session,
@@ -128,6 +182,12 @@ fn main() {
             updater::restart_after_update
         ])
         .setup(|app| {
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(error) = hide_windows_caption(&window) {
+                    eprintln!("{error}");
+                }
+            }
             updater::setup(app)?;
             let show = MenuItem::with_id(app, "show", "显示盯盘管家", true, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "应用设置", true, None::<&str>)?;

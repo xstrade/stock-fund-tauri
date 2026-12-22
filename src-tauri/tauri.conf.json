@@ -14,6 +14,7 @@
       {
         "label": "main",
         "title": "盯盘管家",
+        "hiddenTitle": true,
         "width": 390,
         "height": 510,
         "minWidth": 290,

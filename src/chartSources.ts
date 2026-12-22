@@ -241,7 +241,7 @@ function eastmoneySource(
 
 function tencentSource(
   origin: string, market: string, code: string, intraday: boolean,
-  period: KlinePeriod, request: HistoryRequest,
+  period: KlinePeriod, request: HistoryRequest, isIndex: boolean,
 ): HistorySource | null {
   const american = isUSMarket(market)
   const symbol = intraday ? tencentQuoteSymbol(market, code) : tencentHistorySymbol(market, code)
@@ -291,7 +291,8 @@ function tencentSource(
         const value = point(date, `${time.slice(0, 2)}:${time.slice(2)}`, price, price, price, price, null)
         if (delta == null) canEstimate = false
         else estimatedAmount += value.close * delta
-        const averagePrice = cumulative != null && cumulative > 0
+        // Aggregate turnover per share is not an index level.
+        const averagePrice = !isIndex && cumulative != null && cumulative > 0
           ? positivePrice(Number(totalAmount) / cumulative) ?? (canEstimate ? estimatedAmount / cumulative : null)
           : null
         const preceding = points.get(value.time)?.volumeShares
@@ -316,7 +317,7 @@ function tencentSource(
 }
 
 export async function loadProviderHistory(
-  row: Pick<Stock, 'info_market' | 'info_code'>,
+  row: Pick<Stock, 'info_market' | 'info_code' | 'stock_type'>,
   period: ChartPeriod,
   signal: AbortSignal | undefined,
   request: HistoryRequest,
@@ -331,7 +332,8 @@ export async function loadProviderHistory(
   const date = chinaDateFormat.formatToParts()
   const today = ['year', 'month', 'day'].map((type) => date.find((part) => part.type === type)?.value).join('-')
   const eastmoney = (origin: string, load = request) => eastmoneySource(origin, market, code, intraday, minuteKline, klt, today, clientId, load)
-  const tencent = (origin: string) => tencentPeriod && tencentSource(origin, market, code, intraday, tencentPeriod, request)
+  const isIndex = row.stock_type?.trim() === '指数'
+  const tencent = (origin: string) => tencentPeriod && tencentSource(origin, market, code, intraday, tencentPeriod, request, isIndex)
   const sina = intraday ? null : sinaKlineSource(market, code, minuteKline ? period : periods[period][1], today, request)
   const extensionProxy = intraday ? null : eastmoney('https://noisy-disk-b11f.yxbzcy.workers.dev/push2his', async <T>(url: URL, label: string, proxySignal: AbortSignal) => {
     try {

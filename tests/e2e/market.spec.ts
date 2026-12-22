@@ -1,5 +1,5 @@
 import { expect, test, type Route } from '@playwright/test'
-import type { HistoryPoint } from '../../src/chartSources'
+import { loadProviderHistory, type HistoryPoint } from '../../src/chartSources'
 
 type RequestRecord = {
   host?: string
@@ -9,6 +9,39 @@ type RequestRecord = {
   accountId?: string
   searchParams?: URLSearchParams
 }
+
+test('腾讯分时只对明确标记的指数停用均价', async () => {
+  const results = await Promise.all([
+    { info_market: 1, info_code: '000001', stock_type: '指数', symbol: 'sh000001' },
+    { info_market: 0, info_code: '000001', stock_type: '深市A股', symbol: 'sz000001' },
+    { info_market: 1, info_code: '000001', symbol: 'sh000001' },
+  ].map(async row => {
+    const request = async <T>(url: URL): Promise<T> => {
+      expect(url.hostname).toBe('proxy.finance.qq.com')
+      expect(url.pathname).toBe('/ifzqgtimg/appstock/app/minute/query')
+      expect(url.searchParams.get('code')).toBe(row.symbol)
+      const quote = Array(31).fill('')
+      quote[2] = row.info_code
+      quote[4] = '1000'
+      quote[30] = '20261218100000'
+      return {
+        code: 0,
+        data: { [row.symbol]: {
+          qt: { [row.symbol]: quote },
+          data: { date: '20261218', data: ['0930 1010 20 60000', '1000 1020 25 85000'] },
+        } },
+      } as T
+    }
+    return loadProviderHistory(row, 'intraday', undefined, request, 'fixture')
+  }))
+  const [index, stock, unspecified] = results
+  expect(index.map(point => point.averagePrice)).toEqual([null, null])
+  expect(stock.map(point => point.averagePrice)).toEqual([30, 34])
+  expect(unspecified).toEqual(stock)
+  expect(index).toEqual(stock.map(point => ({ ...point, averagePrice: null })))
+  expect(index.map(({ close, previousClose, volumeShares }) => [close, previousClose, volumeShares]))
+    .toEqual([[1010, 1000, 2000], [1020, 1000, 500]])
+})
 
 for (const useTencent of [false, true]) {
   test(`真实模式登录、切到${useTencent ? '腾讯' : '东方财富备用节点'}报价并验证 K 线降级`, async ({ page }) => {

@@ -9,6 +9,7 @@ import { normalizeShortcut, shortcutFromEvent } from './shortcuts'
 import { useTrayIcon } from './trayIcon'
 import WatchlistSparkline from './WatchlistSparkline.vue'
 import UpdatePanel from './UpdatePanel.vue'
+import appLogo from './icons/app-logo.svg'
 import {
   addSymbol, applyQuotes, deleteSymbol, demo, loadGroups, login,
   loadQuotes, saveDemoGroups, searchSymbols, sessionScope, sortSymbols, symbolKey,
@@ -36,10 +37,16 @@ function isShortcutField(value: unknown): value is ShortcutField {
   return shortcutFields.some(([field]) => field === value)
 }
 
+const minimumOpacity = 20
+function normalizeOpacity(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(minimumOpacity, Math.min(100, Math.round(value))) : defaults.opacity
+}
+
 function readSettings(): typeof defaults {
   try {
     const stored: Partial<typeof defaults> | null = JSON.parse(localStorage.getItem('desktop-settings') || '{}')
-    return { ...defaults, ...stored }
+    return { ...defaults, ...stored, opacity: normalizeOpacity(stored?.opacity) }
   } catch {
     return { ...defaults }
   }
@@ -402,7 +409,7 @@ async function importSettings(event: Event) {
       ...settingsDraft.value,
       compact: old.config.stockView === 'simple',
       pinned: old.config.startToTop === true,
-      opacity: typeof opacity === 'number' && Number.isFinite(opacity) ? Math.max(0, Math.min(100, opacity)) : defaults.opacity,
+      opacity: normalizeOpacity(opacity),
       shortcut: shortcut?.switch === false ? '' :
         typeof shortcut?.keyPad === 'string' ? shortcut.keyPad.replace(/\s*\+\s*/g, '+') : defaults.shortcut,
     }
@@ -416,7 +423,7 @@ async function importSettings(event: Event) {
 
 function saveSettings() {
   return run(async () => {
-    const next = { ...settingsDraft.value }
+    const next = { ...settingsDraft.value, opacity: normalizeOpacity(settingsDraft.value.opacity) }
     const assigned = new Set<string>()
     for (const [field, label] of shortcutFields) {
       const shortcut = normalizeShortcut(next[field])
@@ -526,9 +533,10 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
 </script>
 
 <template>
-  <div class="shell" :class="{ compact: compactList }" :style="{ '--opacity': (panel === 'settings' ? settingsDraft.opacity : settings.opacity) / 100 }">
+  <div class="shell" :class="{ compact: compactList }" :style="{ opacity: panel === 'list' ? settings.opacity / 100 : 1 }">
     <div v-if="!compactList" class="shell-glow" aria-hidden="true"></div>
     <header ref="toolbar" class="toolbar" aria-label="应用工具栏" tabindex="0" title="右键打开菜单" @contextmenu="openToolbarMenu" @keydown="handleToolbarKeydown">
+      <img class="brand-logo" :src="appLogo" alt="盯盘管家">
       <template v-if="compactList">
         <form v-if="searchVisible" class="compact-search" @submit.prevent="search" @keydown.esc.prevent="toggleSearch">
           <input ref="compactSearchInput" v-model="query" aria-label="股票名称或代码" placeholder="股票名称或代码">
@@ -553,7 +561,6 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
         <select v-if="listVisible" v-model="groupId" class="group-select" aria-label="分组" :disabled="busy || !groups.length">
           <option v-for="item in groups" :key="item.group_id" :value="item.group_id">{{ item.group_name }}</option>
         </select>
-        <p v-else class="brand">盯盘管家</p>
         <div class="toolbar-actions">
           <button v-if="listVisible" type="button" class="layout-button" aria-label="精简模式" aria-pressed="false" @click="toggleCompact">精简</button>
           <span v-if="demo" class="mode">离线样本</span>
@@ -590,8 +597,8 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
         <label class="setting-row"><span>精简列表</span><input v-model="settingsDraft.compact" type="checkbox"></label>
         <label class="setting-row"><span>窗口置顶</span><input v-model="settingsDraft.pinned" type="checkbox"></label>
         <div class="setting-row opacity-setting">
-          <label for="window-opacity">窗口不透明度</label>
-          <input id="window-opacity" v-model.number="settingsDraft.opacity" type="range" min="0" max="100">
+          <label for="window-opacity">行情窗口不透明度</label>
+          <input id="window-opacity" v-model.number="settingsDraft.opacity" type="range" :min="minimumOpacity" max="100">
           <span class="opacity-value">{{ settingsDraft.opacity }}%</span>
         </div>
         <div class="tray-icon-settings">
@@ -742,7 +749,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   flex-direction: column;
   overflow: hidden;
   background:
-    linear-gradient(180deg, rgba(236, 242, 248, var(--opacity)), rgba(247, 249, 252, var(--opacity)));
+    linear-gradient(180deg, rgb(236, 242, 248), rgb(247, 249, 252));
 }
 .shell-glow {
   pointer-events: none;
@@ -765,17 +772,12 @@ ul { margin: 0; padding: 0; list-style: none; }
   justify-content: space-between;
   gap: 8px;
   border-bottom: 1px solid var(--line);
-  background: rgba(255, 255, 255, calc(var(--opacity) * 0.55));
+  background: rgba(255, 255, 255, .55);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
 }
-.brand {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-  color: var(--ink);
-}
+.brand-logo { display: block; width: 26px; height: 26px; flex: none; }
+.compact .brand-logo { width: 20px; height: 20px; }
 .mode {
   color: var(--accent-deep);
   font-size: 10px;
@@ -999,7 +1001,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .compact {
   --compact-text: #bdbdbd;
   padding: 0 16px 36px 12px;
-  background: transparent;
+  background: #202b38;
   color: var(--compact-text);
   text-shadow: 0 1px 1px rgb(0 0 0 / 62%);
 }
@@ -1140,7 +1142,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .compact .quote-row:hover { background: rgb(255 255 255 / 8%); }
 .compact .quote-row:focus-within { background: rgb(255 255 255 / 10%); box-shadow: none; }
-.compact .stock { padding: 0; text-shadow: inherit; }
+.compact .stock { padding: 0; color: var(--compact-text); text-shadow: inherit; }
 .compact .stock-name { font-size: 14px; font-weight: 500; }
 .compact .quote-values { grid-template-columns: 54px 45px; gap: 3px; }
 .compact .quote-price, .compact .quote-change {
