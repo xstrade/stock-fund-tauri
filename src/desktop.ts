@@ -23,6 +23,7 @@ export async function setWindowLayout(compact: boolean) {
   await window.setShadow(!compact)
   await window.setMinSize(minimum)
   await window.setSize(size)
+  if (!compact) await desktopCommand('hide_window_caption')
 }
 
 type TrayAction = 'settings' | 'watchlist' | 'watchlist-focused' | 'watchlist-toggle' | 'login'

@@ -4,12 +4,14 @@ test.beforeEach(async ({ page }) => {
   await page.route('https://**/*', route => route.abort())
   await page.goto('/')
   await expect(page.getByRole('button', { name: /示例沪市/ })).toBeVisible()
+  await expect(page.getByRole('banner', { name: '应用工具栏' }).getByRole('img', { name: '盯盘管家' })).toHaveCount(1)
 })
 
 async function openSettingsFromToolbar(page: import('@playwright/test').Page) {
   await page.getByRole('banner', { name: '应用工具栏' }).click({ button: 'right' })
   await page.getByRole('button', { name: '应用设置' }).click()
   await expect(page.getByRole('heading', { name: '应用设置' })).toBeVisible()
+  await expect(page.getByRole('banner', { name: '应用工具栏' }).getByRole('img', { name: '盯盘管家' })).toHaveCount(1)
 }
 
 async function exitCompactFromToolbar(page: import('@playwright/test').Page) {
@@ -166,7 +168,9 @@ test('设置导入仅保留界面配置，并在最小尺寸显示精简列表',
   await expect(page.getByRole('combobox', { name: '分组' })).toHaveCSS('font-size', '11px')
   await expect(page.locator('.window-drag-handle')).toHaveAttribute('data-tauri-drag-region', '')
   await expect(page.locator('.toolbar')).not.toHaveAttribute('data-tauri-drag-region')
-  for (const selector of ['.shell', '.toolbar', '.quote-table']) {
+  await expect(page.locator('.shell')).toHaveCSS('background-color', 'rgb(32, 43, 56)')
+  await expect(page.locator('.compact .stock').first()).toHaveCSS('color', 'rgb(189, 189, 189)')
+  for (const selector of ['.toolbar', '.quote-table']) {
     await expect(page.locator(selector)).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
     await expect(page.locator(selector)).toHaveCSS('background-image', 'none')
   }
@@ -233,6 +237,7 @@ test('精简版单行工具栏能切组、搜索和打开右键菜单', async ({
   await expect(page.locator('.shell')).toHaveClass('shell compact')
 
   const toolbar = page.getByRole('banner', { name: '应用工具栏' })
+  await expect(toolbar.getByRole('img', { name: '盯盘管家' })).toHaveCount(1)
   const group = page.getByRole('combobox', { name: '分组' })
   const drag = page.locator('.window-drag-handle')
   const searchButton = page.getByRole('button', { name: '搜索股票' })
@@ -257,6 +262,7 @@ test('精简版单行工具栏能切组、搜索和打开右键菜单', async ({
 
   const rowY = (await page.locator('.quote-row').first().boundingBox())!.y
   await searchButton.click()
+  await expect(toolbar.getByRole('img', { name: '盯盘管家' })).toHaveCount(1)
   const searchInput = page.getByRole('textbox', { name: '股票名称或代码' })
   await expect(searchInput).toBeFocused()
   await expect(closeButton).toBeVisible()
@@ -422,4 +428,53 @@ test('模拟 Tauri 快捷键注册失败并通过托盘事件返回自选', asyn
   await emitWatchlist('watchlist-toggle')
   await expect(previousGroupShortcut).toHaveValue('Alt+Q')
   expect(await page.evaluate(() => window.__windowActions)).toHaveLength(2)
+})
+
+
+test('行情不透明度仅在保存后应用，设置页始终不透明并可从最低值恢复', async ({ page }) => {
+  const shell = page.locator('.shell')
+  await openSettingsFromToolbar(page)
+  const slider = page.getByLabel('行情窗口不透明度')
+  await expect(slider).toHaveAttribute('min', '20')
+  await slider.fill('20')
+  await expect(shell).toHaveCSS('opacity', '1')
+  await page.getByRole('button', { name: '取消' }).click()
+  await expect(shell).toHaveCSS('opacity', '0.95')
+  await openSettingsFromToolbar(page)
+  await expect(slider).toHaveValue('95')
+  await slider.fill('20')
+  await page.getByRole('button', { name: '保存设置' }).click()
+  await expect(shell).toHaveCSS('opacity', '0.2')
+  await expect(page.getByRole('button', { name: /示例沪市/ })).toBeVisible()
+  await page.reload()
+  await expect(shell).toHaveCSS('opacity', '0.2')
+  await openSettingsFromToolbar(page)
+  await expect(shell).toHaveCSS('opacity', '1')
+  await expect(slider).toHaveValue('20')
+  await slider.fill('100')
+  await page.getByRole('button', { name: '保存设置' }).click()
+  await expect(shell).toHaveCSS('opacity', '1')
+  await expect(shell).toHaveCSS('background-image', /linear-gradient/)
+  await page.getByRole('button', { name: '精简模式' }).click()
+  await expect(shell).toHaveCSS('opacity', '1')
+  await expect(shell).toHaveCSS('background-color', 'rgb(32, 43, 56)')
+  await openSettingsFromToolbar(page)
+  await slider.fill('60')
+  await expect(shell).toHaveCSS('opacity', '1')
+  await page.getByRole('button', { name: '保存设置' }).click()
+  await expect(shell).toHaveCSS('opacity', '0.6')
+  await page.reload()
+  await expect(shell).toHaveClass('shell compact')
+  await expect(shell).toHaveCSS('opacity', '0.6')
+})
+
+test('旧设置中的零或异常不透明度不会让行情窗口无法恢复', async ({ page }) => {
+  for (const [value, expected] of [[0, '0.2'], [-20, '0.2'], [null, '0.95']] as const) {
+    await page.evaluate(value => localStorage.setItem('desktop-settings', JSON.stringify({ opacity: value })), value)
+    await page.reload()
+    await expect(page.locator('.shell')).toHaveCSS('opacity', expected)
+    await openSettingsFromToolbar(page)
+    await expect(page.locator('.shell')).toHaveCSS('opacity', '1')
+    await page.getByRole('button', { name: '取消' }).click()
+  }
 })
