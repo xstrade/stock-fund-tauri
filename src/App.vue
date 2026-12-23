@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  PhArrowLineUp, PhCaretDown, PhChartLineUp, PhDotsSix, PhGearSix,
+  PhArrowLineUp, PhChartLineUp, PhDotsSix, PhGearSix,
   PhKeyReturn, PhMagnifyingGlass, PhPushPin, PhTrash, PhX,
 } from '@phosphor-icons/vue'
 import { desktopCommand, fitWindowHeight, isTauri, listenTray, listenWindowMoved, setWindowLayout, windowAction } from './desktop'
@@ -85,6 +85,7 @@ const marketAppearance = computed(() => panel.value === 'list' ? {
 } : undefined)
 const shell = ref<HTMLElement | null>(null)
 const toolbar = ref<HTMLElement | null>(null)
+const groupTabs = ref<HTMLElement | null>(null)
 const toolbarMenu = ref<HTMLElement | null>(null)
 const content = ref<HTMLElement | null>(null)
 const watchlist = ref<HTMLElement | null>(null)
@@ -141,6 +142,18 @@ watch([compactList, toolbar, toolbarMenu, watchlist, watchlistBody, watchlistRes
   }
   onCleanup(() => observer.disconnect())
   queueWindowResize()
+}, { flush: 'post' })
+
+watch([groupId, listVisible], async () => {
+  await nextTick()
+  const tabs = groupTabs.value
+  const active = tabs?.querySelector<HTMLElement>('.active')
+  if (tabs && active) {
+    if (active.offsetLeft < tabs.scrollLeft) tabs.scrollLeft = active.offsetLeft
+    else if (active.offsetLeft + active.offsetWidth > tabs.scrollLeft + tabs.clientWidth) {
+      tabs.scrollLeft = active.offsetLeft + active.offsetWidth - tabs.clientWidth
+    }
+  }
 }, { flush: 'post' })
 
 watch([lastGroupKey, groupId], ([key, id]) => {
@@ -605,13 +618,6 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
           <button type="button" class="cancel-compact-search" aria-label="取消搜索" @click="toggleSearch">取消</button>
         </form>
         <template v-else>
-          <div class="compact-group" :title="group?.group_name || '切换分组'">
-            <span aria-hidden="true">{{ group?.group_name || '分组' }}</span>
-            <PhCaretDown :size="12" weight="bold" aria-hidden="true" />
-            <select v-model="groupId" class="group-select" aria-label="分组" :disabled="busy || !groups.length">
-              <option v-for="item in groups" :key="item.group_id" :value="item.group_id">{{ item.group_name }}</option>
-            </select>
-          </div>
           <div class="window-drag-handle" data-tauri-drag-region title="拖动窗口"><PhDotsSix :size="18" aria-hidden="true" /></div>
           <button ref="compactSearchButton" type="button" class="icon-button" :disabled="!group" aria-label="搜索股票" title="搜索股票" @click="toggleSearch"><PhMagnifyingGlass aria-hidden="true" /></button>
           <button type="button" class="icon-button" :aria-pressed="settings.pinned" :disabled="busy" aria-label="窗口置顶" title="窗口置顶" @click="toggleWindowPin"><PhPushPin :weight="settings.pinned ? 'fill' : 'regular'" aria-hidden="true" /></button>
@@ -619,9 +625,6 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
         <button type="button" class="icon-button compact-close" aria-label="隐藏到托盘" title="快速隐藏（Esc）" @click="windowAction('close').catch(report)"><PhX aria-hidden="true" /></button>
       </template>
       <template v-else>
-        <select v-if="listVisible" v-model="groupId" class="group-select" aria-label="分组" :disabled="busy || !groups.length">
-          <option v-for="item in groups" :key="item.group_id" :value="item.group_id">{{ item.group_name }}</option>
-        </select>
         <div class="toolbar-actions">
           <button v-if="listVisible" type="button" class="layout-button" aria-label="精简模式" aria-pressed="false" @click="toggleCompact">精简</button>
           <span v-if="demo" class="mode">离线样本</span>
@@ -637,6 +640,9 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
       </div>
     </header>
 
+    <nav v-if="listVisible" ref="groupTabs" class="group-tabs" aria-label="分组">
+      <button v-for="item in groups" :key="item.group_id" type="button" :class="{ active: item.group_id === groupId }" :aria-current="item.group_id === groupId ? 'page' : undefined" :disabled="busy" @click="groupId = item.group_id">{{ item.group_name }}</button>
+    </nav>
     <main ref="content" class="content">
       <UpdatePanel :visible="panel === 'settings'" :show-notice="panel !== 'startup'" @open-settings="openSettings" />
       <p v-if="status" class="notice" role="status">{{ status }}</p>
@@ -876,14 +882,11 @@ ul { margin: 0; padding: 0; list-style: none; }
 .icon-button:enabled:hover, .icon-button[aria-expanded=true] { color: var(--accent); background: var(--accent-soft); }
 .content { display: flex; flex: 1; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; overflow: auto; }
 .content > .notice { margin: 8px 10px 0; }
-.group-select {
-  min-width: 0;
-  max-width: 60%;
-  padding: 4px 8px;
-  font-weight: 600;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.8);
-}
+.group-tabs { position: relative; display: flex; flex: none; min-width: 0; overflow-x: auto; border-bottom: 1px solid var(--accent-soft); scrollbar-width: thin; }
+.group-tabs button { flex: none; border: 0; padding: 7px 10px; background: transparent; color: var(--muted); white-space: nowrap; }
+.group-tabs button.active { color: var(--accent); font-weight: 700; }
+.compact .group-tabs button { padding: 4px 8px; color: rgb(255 255 255 / 65%); font-size: 11px; }
+.compact .group-tabs button.active { color: #fff; }
 .watchlist { flex: 1; min-width: 0; min-height: 0; overflow: auto; }
 .watchlist-body { display: flow-root; }
 .layout-button {
@@ -1118,33 +1121,6 @@ ul { margin: 0; padding: 0; list-style: none; }
 .compact .icon-button[aria-pressed=true],
 .compact .icon-button[aria-expanded=true] { color: #fff; background: rgb(255 255 255 / 14%); }
 .compact .compact-close:enabled:hover { background: rgb(204 87 87 / 32%); }
-.compact-group {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  min-width: 0;
-  max-width: 45%;
-  height: 27px;
-  padding: 0 3px;
-  border-radius: 5px;
-  font-size: 11px;
-  font-weight: 600;
-}
-.compact-group:hover, .compact-group:focus-within { background: rgb(255 255 255 / 14%); }
-.compact-group span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.compact-group > svg { flex: none; }
-.compact .group-select {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  max-width: none;
-  opacity: 0;
-  cursor: pointer;
-  font-size: 11px;
-}
-.compact .group-select option { background: var(--surface-solid); color: var(--ink); font-size: 13px; }
 .toolbar-menu {
   position: absolute;
   top: 100%;
@@ -1385,7 +1361,7 @@ ul { margin: 0; padding: 0; list-style: none; }
   -webkit-backdrop-filter: blur(12px);
 }
 .settings-actions button { min-width: 82px; min-height: 34px; }
-.shell[data-market] :is(.toolbar, .quote-table, .empty, .results, .layout-button, .group-select, .search input) {
+.shell[data-market] :is(.toolbar, .quote-table, .empty, .results, .layout-button, .search input) {
   background: transparent;
   box-shadow: none;
   backdrop-filter: none;

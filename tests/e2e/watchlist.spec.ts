@@ -59,7 +59,7 @@ async function mockDesktop(page: import('@playwright/test').Page, commandHandler
 }
 
 test('切换分组并搜索、添加、置顶、删除，重启页面后保留结果', async ({ page }) => {
-  await page.getByRole('combobox', { name: '分组' }).selectOption({ label: '基金' })
+  await page.getByRole('button', { name: '基金', exact: true }).click()
   const search = page.getByRole('textbox', { name: '股票名称或代码' })
   await expect(search).toBeHidden()
   await page.getByRole('button', { name: '搜索股票' }).click()
@@ -73,7 +73,7 @@ test('切换分组并搜索、添加、置顶、删除，重启页面后保留�
   await search.press('Escape')
   await expect(search).toBeHidden()
   await page.reload()
-  await page.getByRole('combobox', { name: '分组' }).selectOption({ label: '基金' })
+  await page.getByRole('button', { name: '基金', exact: true }).click()
   await expect(page.locator('.quotes li').first()).toContainText('600000')
   await row.getByRole('button', { name: '删除' }).click()
   await expect(row).toHaveCount(0)
@@ -92,7 +92,7 @@ test('打开图表、切换周期并返回自选', async ({ page }) => {
   }
   await page.getByRole('button', { name: '返回自选' }).click()
   await expect(page.locator('canvas')).toHaveCount(0)
-  await expect(page.getByRole('combobox', { name: '分组' })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: '分组' })).toBeVisible()
 })
 
 test('K 线支持普通滚轮和小幅滚动缩放', async ({ page }) => {
@@ -203,7 +203,7 @@ test('设置导入仅保留界面配置，并在最小尺寸显示精简列表',
   await expect(page.locator('.shell')).not.toHaveClass('shell compact')
   await page.getByRole('button', { name: '精简模式' }).click()
   await expect(page.locator('.shell')).toHaveClass('shell compact')
-  await expect(page.getByRole('combobox', { name: '分组' })).toHaveCSS('font-size', '11px')
+  await expect(page.getByRole('navigation', { name: '分组' }).getByRole('button').first()).toHaveCSS('font-size', '11px')
   await expect(page.locator('.window-drag-handle')).toHaveAttribute('data-tauri-drag-region', '')
   await expect(page.locator('.toolbar')).not.toHaveAttribute('data-tauri-drag-region')
   await expect(page.locator('.shell')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0.8)')
@@ -241,11 +241,11 @@ test('精简模式从原分组打开分时，返回和重启后恢复滚动位�
     saveDemoGroups(groups)
   })
   await page.reload()
-  const group = page.getByRole('combobox', { name: '分组' })
-  await group.selectOption({ label: '基金' })
+  const group = page.getByRole('navigation', { name: '分组' })
+  await group.getByRole('button', { name: '基金', exact: true }).click()
   await page.getByRole('button', { name: '精简模式' }).click()
   await expect(page.locator('.shell')).toHaveClass('shell compact')
-  await expect(group.locator('option:checked')).toHaveText('基金')
+  await expect(group.getByRole('button', { name: '基金', exact: true })).toHaveAttribute('aria-current', 'page')
   await page.setViewportSize({ width: 230, height: 365 })
   const list = page.locator('.watchlist')
   await list.evaluate(element => { element.scrollTop = 160 })
@@ -255,15 +255,15 @@ test('精简模式从原分组打开分时，返回和重启后恢复滚动位�
   await expect(page.getByRole('button', { name: '分时', exact: true })).toHaveAttribute('aria-pressed', 'true')
   await expect(page.locator('canvas').first()).toBeVisible()
   await page.getByRole('button', { name: '返回自选' }).click()
-  await expect(group).toHaveValue('2')
+  await expect(group.getByRole('button', { name: '基金', exact: true })).toHaveAttribute('aria-current', 'page')
   await expect.poll(() => list.evaluate(element => element.scrollTop)).toBe(160)
-  await group.selectOption({ label: '我的自选' })
+  await group.getByRole('button', { name: '我的自选', exact: true }).click()
   await expect.poll(() => list.evaluate(element => element.scrollTop)).toBe(0)
-  await group.selectOption({ label: '基金' })
+  await group.getByRole('button', { name: '基金', exact: true }).click()
   await expect.poll(() => list.evaluate(element => element.scrollTop)).toBe(160)
 
   await page.reload()
-  await expect(group).toHaveValue('2')
+  await expect(group.getByRole('button', { name: '基金', exact: true })).toHaveAttribute('aria-current', 'page')
   await expect(page.locator('.shell')).toHaveClass('shell compact')
   await expect.poll(() => list.evaluate(element => element.scrollTop)).toBe(160)
   await exitCompactFromToolbar(page)
@@ -276,17 +276,17 @@ test('精简版单行工具栏能切组、搜索和打开右键菜单', async ({
 
   const toolbar = page.getByRole('banner', { name: '应用工具栏' })
   await expect(toolbar.getByRole('img', { name: '盯盘管家' })).toHaveCount(1)
-  const group = page.getByRole('combobox', { name: '分组' })
+  const group = page.getByRole('navigation', { name: '分组' })
   const drag = page.locator('.window-drag-handle')
   const searchButton = page.getByRole('button', { name: '搜索股票' })
   const pinButton = page.getByRole('button', { name: '窗口置顶' })
   const closeButton = page.getByRole('button', { name: '隐藏到托盘' })
 
   await expect(page.getByRole('button', { name: '更多操作' })).toHaveCount(0)
-  for (const control of [group, drag, searchButton, pinButton, closeButton]) {
+  for (const control of [drag, searchButton, pinButton, closeButton]) {
     await expect(control).toBeVisible()
   }
-  const boxes = await Promise.all([group, drag, searchButton, pinButton, closeButton]
+  const boxes = await Promise.all([drag, searchButton, pinButton, closeButton]
     .map(control => control.boundingBox()))
   expect(boxes.every(Boolean)).toBe(true)
   const positions = boxes.map(box => ({ x: box!.x, right: box!.x + box!.width, y: box!.y }))
@@ -294,7 +294,7 @@ test('精简版单行工具栏能切组、搜索和打开右键菜单', async ({
     expect(positions[index].x).toBeGreaterThanOrEqual(positions[index - 1].right)
     expect(Math.abs(positions[index].y - positions[0].y)).toBeLessThanOrEqual(8)
   }
-  expect(positions[2].x).toBeGreaterThan(positions[0].right)
+  expect(positions[1].x).toBeGreaterThanOrEqual(positions[0].right)
   await expect(toolbar).not.toHaveAttribute('data-tauri-drag-region')
   await expect(drag).toHaveAttribute('data-tauri-drag-region', '')
 
@@ -304,7 +304,7 @@ test('精简版单行工具栏能切组、搜索和打开右键菜单', async ({
   const searchInput = page.getByRole('textbox', { name: '股票名称或代码' })
   await expect(searchInput).toBeFocused()
   await expect(closeButton).toBeVisible()
-  await expect(group).toHaveCount(0)
+  await expect(group).toBeVisible()
   await expect(drag).toHaveCount(0)
   await expect(searchButton).toHaveCount(0)
   await expect(pinButton).toHaveCount(0)
@@ -355,12 +355,12 @@ test('自定义快捷键可唤出自选并左右切换分组，设置在重启�
   await page.getByLabel('向右切换分组').fill('Alt+ArrowRight')
   await page.getByRole('button', { name: '保存设置' }).click()
 
-  const group = page.getByRole('combobox', { name: '分组' })
+  const group = page.getByRole('navigation', { name: '分组' })
   await expect(group).toBeVisible()
   await group.press('Alt+ArrowRight')
-  await expect(group).toHaveValue('2')
+  await expect(group.getByRole('button', { name: '基金', exact: true })).toHaveAttribute('aria-current', 'page')
   await page.keyboard.press('Alt+ArrowLeft')
-  await expect(group).toHaveValue('1')
+  await expect(group.getByRole('button', { name: '我的自选', exact: true })).toHaveAttribute('aria-current', 'page')
 
   await page.getByRole('button', { name: '示例沪市' }).click()
   await page.keyboard.press('Alt+Q')
@@ -379,7 +379,7 @@ test('重复快捷键提示冲突且不覆盖已保存的设置', async ({ page 
   await page.getByLabel('向左切换分组').fill('Alt+ArrowLeft')
   await page.getByLabel('向右切换分组').fill('Alt+ArrowRight')
   await page.getByRole('button', { name: '保存设置' }).click()
-  await expect(page.getByRole('combobox', { name: '分组' })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: '分组' })).toBeVisible()
 
   const savedSettings = await page.evaluate(() => localStorage.getItem('desktop-settings'))
   await openSettingsFromToolbar(page)
@@ -407,7 +407,7 @@ test('模拟 Tauri 快捷键注册失败并通过托盘事件返回自选', asyn
   await openSettingsFromToolbar(page)
   await page.getByLabel('唤出自选页面').fill('Alt+Q')
   await page.getByRole('button', { name: '保存设置' }).click()
-  await expect(page.getByRole('combobox', { name: '分组' })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: '分组' })).toBeVisible()
 
   const savedSettings = await page.evaluate(() => localStorage.getItem('desktop-settings'))
   await openSettingsFromToolbar(page)
@@ -429,11 +429,11 @@ test('模拟 Tauri 快捷键注册失败并通过托盘事件返回自选', asyn
   await emitWatchlist('watchlist-focused')
   await expect(previousGroupShortcut).toHaveValue('Alt+Q')
   await emitWatchlist()
-  await expect(page.getByRole('combobox', { name: '分组' })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: '分组' })).toBeVisible()
   await page.getByRole('button', { name: '示例沪市' }).click()
   await expect(page.locator('canvas').first()).toBeVisible()
   await emitWatchlist()
-  await expect(page.getByRole('combobox', { name: '分组' })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: '分组' })).toBeVisible()
   await expect(page.locator('canvas')).toHaveCount(0)
 
   await page.getByRole('button', { name: '示例沪市' }).click()
@@ -573,13 +573,13 @@ test('自选窗口随分组和屏幕调整高度，列表左右各留 4px', asyn
   `)
   const height = () => page.locator('body').getAttribute('data-window-height')
   await expect.poll(async () => Number(await height())).toBeGreaterThan(100)
-  await expect.poll(async () => Number(await height())).toBeLessThan(150)
+  await expect.poll(async () => Number(await height())).toBeLessThan(180)
   const table = page.locator('.quote-table')
   await expect(table).toHaveCSS('margin-left', '4px')
   await expect(table).toHaveCSS('margin-right', '4px')
 
-  const group = page.getByRole('combobox', { name: '分组' })
-  await group.selectOption({ label: '基金' })
+  const group = page.getByRole('navigation', { name: '分组' })
+  await group.getByRole('button', { name: '基金', exact: true }).click()
   await expect.poll(height).toBe('326')
   await page.getByRole('button', { name: '精简模式' }).click()
   await expect.poll(height).toBe('350')
@@ -596,6 +596,6 @@ test('自选窗口随分组和屏幕调整高度，列表左右各留 4px', asyn
   await expect.poll(height).toBe('280')
   await page.setViewportSize({ width: 230, height: 280 })
   await expect.poll(() => page.locator('.watchlist').evaluate(list => list.scrollHeight > list.clientHeight)).toBe(true)
-  await group.selectOption({ label: '我的自选' })
-  await expect.poll(height).toBe('80')
+  await group.getByRole('button', { name: '我的自选', exact: true }).click()
+  await expect.poll(height).toBe('86')
 })
