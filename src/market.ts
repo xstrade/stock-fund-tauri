@@ -32,6 +32,7 @@ export interface Stock extends Quote {
 export interface WatchlistGroup {
   group_id: GroupId
   group_name: string
+  isDefault?: number | boolean | string
   position: Stock[]
 }
 
@@ -64,16 +65,16 @@ const symbols: (Stock & { price: number })[] = [
   { info_id: 3, info_name: '示例基金 C', info_code: '510300', info_market: 1, price: 4.52, zdf: 0.35 },
 ]
 const initialGroups: WatchlistGroup[] = [
-  { group_id: 1, group_name: '我的自选', position: symbols.slice(0, 2) },
+  { group_id: 1, group_name: '我的自选', isDefault: 1, position: symbols.slice(0, 2) },
   { group_id: 2, group_name: '基金', position: symbols.slice(2) },
 ]
 
 export const symbolKey = (row: Pick<Stock, 'info_market' | 'info_code'>) => `${row.info_market}.${row.info_code}`
 
-async function request<T>(path: string, user: Session | null, body?: object, signal?: AbortSignal): Promise<T> {
+async function request<T>(path: string, user: Session | null, body?: object, method = body === undefined ? 'GET' : 'POST'): Promise<T> {
   const url = new URL(path, sessionScope)
   const response = await (isTauri() ? tauriFetch : fetch)(url, {
-    method: body === undefined ? 'GET' : 'POST',
+    method,
     headers: {
       platform: '1',
       token: user?.token ?? '',
@@ -83,7 +84,6 @@ async function request<T>(path: string, user: Session | null, body?: object, sig
     body: body === undefined ? undefined : JSON.stringify(body),
     redirect: 'error',
     maxRedirections: 0,
-    signal,
   })
   if (!response.ok) throw new Error(`请求失败（${response.status}）`)
   const result: ServiceResult<T> = await response.json()
@@ -100,13 +100,32 @@ export async function login(account: string, password: string): Promise<Session>
 }
 
 export async function loadGroups(user: Session | null): Promise<WatchlistGroup[]> {
-  if (demo) return JSON.parse(localStorage.getItem('demo-groups') || JSON.stringify(initialGroups))
-  return (await request<{ groups?: WatchlistGroup[] } | null>('position/info?type=1', user))?.groups ?? []
+  const groups = demo
+    ? JSON.parse(localStorage.getItem('demo-groups') || JSON.stringify(initialGroups)) as WatchlistGroup[]
+    : (await request<{ groups?: (Omit<WatchlistGroup, 'position'> & { position?: Stock[] | null })[] } | null>(
+      'position/info?type=1', user,
+    ))?.groups ?? []
+  return groups.map(group => ({
+    ...group,
+    isDefault: group.isDefault ?? (demo ? group.group_id === 1 : group.group_name === '默认分组'),
+    position: group.position ?? [],
+  }))
 }
 
 export function saveDemoGroups(groups: WatchlistGroup[]) {
   localStorage.setItem('demo-groups', JSON.stringify(groups))
 }
+
+export const isDefaultGroup = (group: WatchlistGroup) => Number(group.isDefault) === 1
+
+export const createGroup = (user: Session | null, name: string) =>
+  request<{ group_id?: GroupId; group_default?: number } | null>('group', user, { group_type: 1, group_name: name })
+
+export const renameGroup = (user: Session | null, id: GroupId, name: string) =>
+  request(`group/${encodeURIComponent(id)}`, user, { group_type: 1, group_name: name })
+
+export const deleteGroup = (user: Session | null, id: GroupId) =>
+  request(`group/${encodeURIComponent(id)}`, user, undefined, 'DELETE')
 
 async function requestPublicData<T>(
   url: URL,

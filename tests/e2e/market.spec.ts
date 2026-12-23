@@ -10,6 +10,69 @@ type RequestRecord = {
   searchParams?: URLSearchParams
 }
 
+test('分组管理沿用插件接口，删除失败时可安全重试', async ({ page }) => {
+  let rejectDelete = true
+  const headers = {
+    'access-control-allow-origin': '*',
+    'access-control-allow-headers': '*',
+    'access-control-allow-methods': 'GET, POST, DELETE',
+  }
+  await page.route('https://**/*', async route => {
+    const request = route.request()
+    const { hostname, pathname } = new URL(request.url())
+    const method = request.method()
+    if (hostname !== 'api.hqzs.top') return route.abort()
+    if (method === 'OPTIONS') return route.fulfill({ status: 204, headers })
+    const succeed = (data: unknown) => route.fulfill({ headers, json: { status: '000', data } })
+    if (pathname === '/apis/account/login') return succeed({ token: 'fixture', account_id: 42 })
+    expect(request.headers().token).toBe('fixture')
+    expect(request.headers().accountid).toBe('42')
+    if (pathname === '/apis/position/info') {
+      return succeed({ groups: [{ group_id: 1, group_name: '默认分组', isDefault: 1, position: null }] })
+    }
+    if (pathname === '/apis/group') {
+      expect(method).toBe('POST')
+      expect(request.postDataJSON()).toEqual({ group_type: 1, group_name: '新组' })
+      return succeed({ group_id: 2, group_name: '新组' })
+    }
+    if (pathname === '/apis/group/2' && method === 'POST') {
+      expect(request.postDataJSON()).toEqual({ group_type: 1, group_name: '改名' })
+      return succeed(1)
+    }
+    if (pathname === '/apis/group/2' && method === 'DELETE') {
+      expect(request.postData()).toBeNull()
+      if (!rejectDelete) return succeed(2)
+      rejectDelete = false
+      return route.fulfill({ headers, json: { status: '999', message: '暂时无法删除' } })
+    }
+    return route.abort()
+  })
+  await page.goto('/')
+  await page.getByLabel('账号').fill('fixture')
+  await page.getByLabel('密码').fill('fixture')
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+  const manage = page.getByRole('button', { name: '管理分组' })
+  const tabs = page.getByRole('navigation', { name: '分组' })
+  const dialog = page.getByRole('dialog')
+  await manage.click()
+  await dialog.getByRole('button', { name: '新增分组' }).click()
+  await dialog.getByLabel('分组名称').fill('新组')
+  await dialog.getByRole('button', { name: '保存' }).click()
+  await expect(tabs.getByRole('button', { name: '新组' })).toHaveAttribute('aria-current', 'page')
+  await manage.click()
+  await dialog.getByRole('button', { name: '重命名新组' }).click()
+  await dialog.getByLabel('分组名称').fill('改名')
+  await dialog.getByRole('button', { name: '保存' }).click()
+  await expect(tabs.getByRole('button', { name: '改名' })).toHaveAttribute('aria-current', 'page')
+  await manage.click()
+  await dialog.getByRole('button', { name: '删除改名' }).click()
+  await dialog.getByRole('button', { name: '确认删除' }).click()
+  await expect(dialog.getByRole('alert')).toHaveText('暂时无法删除')
+  await expect(dialog).toContainText('及其中 0 条自选')
+  await dialog.getByRole('button', { name: '确认删除' }).click()
+  await expect(tabs.getByRole('button', { name: '默认分组' })).toHaveAttribute('aria-current', 'page')
+})
+
 test('腾讯分时只对明确标记的指数停用均价', async () => {
   const results = await Promise.all([
     { info_market: 1, info_code: '000001', stock_type: '指数', symbol: 'sh000001' },

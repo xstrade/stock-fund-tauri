@@ -2,7 +2,7 @@
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   PhArrowLineUp, PhChartLineUp, PhDotsSix, PhGearSix,
-  PhKeyReturn, PhMagnifyingGlass, PhPushPin, PhTrash, PhX,
+  PhKeyReturn, PhListBullets, PhMagnifyingGlass, PhPushPin, PhTrash, PhX,
 } from '@phosphor-icons/vue'
 import { desktopCommand, fitWindowHeight, isTauri, listenTray, listenWindowMoved, setWindowLayout, windowAction } from './desktop'
 import { normalizeShortcut, shortcutFromEvent } from './shortcuts'
@@ -11,12 +11,13 @@ import WatchlistSparkline from './WatchlistSparkline.vue'
 import UpdatePanel from './UpdatePanel.vue'
 import appLogo from './icons/app-logo.svg'
 import {
-  addSymbol, applyQuotes, deleteSymbol, demo, loadGroups, login,
-  loadQuotes, saveDemoGroups, searchSymbols, sessionScope, sortSymbols, symbolKey,
+  addSymbol, applyQuotes, createGroup, deleteGroup, deleteSymbol, demo, isDefaultGroup,
+  loadGroups, loadQuotes, login, renameGroup, saveDemoGroups, searchSymbols, sessionScope, sortSymbols, symbolKey,
 } from './market'
 import type { GroupId, Session, Stock, WatchlistGroup } from './market'
 
 type Panel = 'startup' | 'login' | 'list' | 'settings'
+type GroupEdit = { kind: 'create' } | { kind: 'rename' | 'delete'; group: WatchlistGroup }
 type LegacySettings = {
   config?: { stockView?: unknown; startToTop?: unknown; viewTransparency?: unknown }
   shortcutKey?: { windowShow?: { switch?: unknown; keyPad?: unknown } }
@@ -86,6 +87,17 @@ const marketAppearance = computed(() => panel.value === 'list' ? {
 const shell = ref<HTMLElement | null>(null)
 const toolbar = ref<HTMLElement | null>(null)
 const groupTabs = ref<HTMLElement | null>(null)
+const groupDialog = ref<HTMLDialogElement | null>(null)
+const groupManagerOpen = ref(false)
+const groupEdit = ref<GroupEdit | null>(null)
+const groupName = ref('')
+const groupError = ref('')
+const newGroupButton = ref<HTMLButtonElement | null>(null)
+const groupNameInput = ref<HTMLInputElement | null>(null)
+const cancelGroupEditButton = ref<HTMLButtonElement | null>(null)
+const groupDialogTitle = computed(() => groupEdit.value?.kind === 'create' ? '新增分组'
+  : groupEdit.value?.kind === 'rename' ? '重命名分组'
+    : groupEdit.value?.kind === 'delete' ? '删除分组' : '管理分组')
 const toolbarMenu = ref<HTMLElement | null>(null)
 const content = ref<HTMLElement | null>(null)
 const watchlist = ref<HTMLElement | null>(null)
@@ -127,6 +139,7 @@ function queueWindowResize() {
       if (toolbar.value && toolbarMenu.value) {
         listHeight = Math.max(listHeight, toolbar.value.offsetHeight + toolbarMenu.value.offsetHeight)
       }
+      if (groupManagerOpen.value) listHeight = Math.max(listHeight, 260)
     }
     await fitWindowHeight(compact, listHeight, layoutChanged)
     appliedCompact = compact
@@ -144,7 +157,9 @@ watch([compactList, toolbar, toolbarMenu, watchlist, watchlistBody, watchlistRes
   queueWindowResize()
 }, { flush: 'post' })
 
-watch([groupId, listVisible], async () => {
+watch(groupManagerOpen, queueWindowResize, { flush: 'post' })
+
+watch([groupId, listVisible, () => group.value?.group_name], async () => {
   await nextTick()
   const tabs = groupTabs.value
   const active = tabs?.querySelector<HTMLElement>('.active')
@@ -306,6 +321,88 @@ async function refresh() {
   }
 }
 
+function openGroupManager() {
+  editGroup(null)
+  groupDialog.value?.showModal()
+  groupManagerOpen.value = true
+}
+
+function closeGroupManager() {
+  groupDialog.value?.close()
+  groupManagerOpen.value = false
+}
+
+watch(listVisible, (visible) => {
+  if (!visible) closeGroupManager()
+})
+
+function editGroup(edit: GroupEdit | null) {
+  groupEdit.value = edit
+  groupName.value = edit?.kind === 'rename' ? edit.group.group_name : ''
+  groupError.value = ''
+  void nextTick(() => {
+    if (edit?.kind === 'delete') cancelGroupEditButton.value?.focus()
+    else if (edit) groupNameInput.value?.select()
+    else newGroupButton.value?.focus()
+  })
+}
+
+function cancelGroupEdit() {
+  if (busy.value) return
+  if (groupEdit.value) editGroup(null)
+  else closeGroupManager()
+}
+
+function submitGroupEdit() {
+  const edit = groupEdit.value
+  if (!edit) return
+  return run(async () => {
+    groupError.value = ''
+    const name = groupName.value.trim()
+    const target = edit.kind === 'create' ? null : edit.group
+    try {
+      if (target && isDefaultGroup(target)) throw new Error('默认分组不能重命名或删除')
+      if (edit.kind !== 'delete') {
+        if (!name) throw new Error('请输入分组名称')
+        if (groups.value.some(item => item.group_id !== target?.group_id && item.group_name === name)) {
+          throw new Error('分组名称已存在')
+        }
+      }
+
+      let nextGroups = groups.value
+      let nextId = groupId.value
+      if (edit.kind === 'create') {
+        const created = demo ? { group_id: crypto.randomUUID() } : await createGroup(user.value, name)
+        if (created?.group_id == null) {
+          closeGroupManager()
+          await refresh()
+          groupId.value = groups.value.find(item => item.group_name === name)?.group_id ?? groupId.value
+          return
+        }
+        nextId = created.group_id
+        nextGroups = [...groups.value, { group_id: nextId, group_name: name, isDefault: created.group_default, position: [] }]
+      } else if (edit.kind === 'rename') {
+        if (name !== edit.group.group_name) {
+          if (!demo) await renameGroup(user.value, edit.group.group_id, name)
+          nextGroups = groups.value.map(item => item.group_id === edit.group.group_id ? { ...item, group_name: name } : item)
+        }
+      } else {
+        if (!demo) await deleteGroup(user.value, edit.group.group_id)
+        const index = groups.value.findIndex(item => item.group_id === edit.group.group_id)
+        nextGroups = groups.value.filter(item => item.group_id !== edit.group.group_id)
+        if (nextId === edit.group.group_id) nextId = (nextGroups[index] ?? nextGroups[index - 1])?.group_id ?? null
+      }
+      if (demo) saveDemoGroups(nextGroups)
+      groups.value = nextGroups
+      groupId.value = nextId
+      closeGroupManager()
+    } catch (error) {
+      if (expired(error) || !groupManagerOpen.value) throw error
+      groupError.value = errorMessage(error)
+    }
+  })
+}
+
 async function submitLogin() {
   await run(async () => {
     user.value = await login(form.value.account, form.value.password)
@@ -430,7 +527,7 @@ function recordShortcut(event: KeyboardEvent, field: ShortcutField) {
 }
 
 function handleKeydown(event: KeyboardEvent) {
-  if (event.defaultPrevented || event.repeat) return
+  if (event.defaultPrevented || event.repeat || groupManagerOpen.value) return
   const target = event.target instanceof Element ? event.target : null
   if (target?.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return
   if (event.key === 'Escape') {
@@ -610,7 +707,6 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
     :data-market="panel === 'list' ? '' : undefined" :style="marketAppearance">
     <div v-if="panel !== 'list'" class="shell-glow" aria-hidden="true"></div>
     <header ref="toolbar" class="toolbar" aria-label="应用工具栏" tabindex="0" title="右键打开菜单" @contextmenu="openToolbarMenu" @keydown="handleToolbarKeydown">
-      <img class="brand-logo" :src="appLogo" alt="盯盘管家">
       <template v-if="compactList">
         <form v-if="searchVisible" class="compact-search" @submit.prevent="search" @keydown.esc.prevent="toggleSearch">
           <input ref="compactSearchInput" v-model="query" aria-label="股票名称或代码" placeholder="股票名称或代码">
@@ -625,6 +721,7 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
         <button type="button" class="icon-button compact-close" aria-label="隐藏到托盘" title="快速隐藏（Esc）" @click="windowAction('close').catch(report)"><PhX aria-hidden="true" /></button>
       </template>
       <template v-else>
+        <img class="brand-logo" :src="appLogo" alt="盯盘管家">
         <div class="toolbar-actions">
           <button v-if="listVisible" type="button" class="layout-button" aria-label="精简模式" aria-pressed="false" @click="toggleCompact">精简</button>
           <span v-if="demo" class="mode">离线样本</span>
@@ -640,9 +737,42 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
       </div>
     </header>
 
-    <nav v-if="listVisible" ref="groupTabs" class="group-tabs" aria-label="分组">
-      <button v-for="item in groups" :key="item.group_id" type="button" :class="{ active: item.group_id === groupId }" :aria-current="item.group_id === groupId ? 'page' : undefined" :disabled="busy" @click="groupId = item.group_id">{{ item.group_name }}</button>
-    </nav>
+    <div v-if="listVisible" class="group-bar">
+      <nav ref="groupTabs" class="group-tabs" aria-label="分组">
+        <button v-for="item in groups" :key="item.group_id" type="button" :class="{ active: item.group_id === groupId }" :aria-current="item.group_id === groupId ? 'page' : undefined" :disabled="busy" @click="groupId = item.group_id">{{ item.group_name }}</button>
+      </nav>
+      <button type="button" class="icon-button manage-groups" aria-label="管理分组" aria-haspopup="dialog" title="管理分组" :disabled="busy" @click="openGroupManager">
+        <PhListBullets aria-hidden="true" />
+      </button>
+    </div>
+    <dialog ref="groupDialog" class="group-dialog" aria-labelledby="group-dialog-title" @cancel.prevent="cancelGroupEdit">
+      <h2 id="group-dialog-title">{{ groupDialogTitle }}</h2>
+      <template v-if="!groupEdit">
+        <ul v-if="groups.length" class="managed-groups">
+          <li v-for="item in groups" :key="item.group_id">
+            <span>{{ item.group_name }} <small v-if="isDefaultGroup(item)">默认</small></span>
+            <template v-if="!isDefaultGroup(item)">
+              <button type="button" :aria-label="`重命名${item.group_name}`" :disabled="busy" @click="editGroup({ kind: 'rename', group: item })">重命名</button>
+              <button type="button" class="delete-group" :aria-label="`删除${item.group_name}`" :disabled="busy" @click="editGroup({ kind: 'delete', group: item })">删除</button>
+            </template>
+          </li>
+        </ul>
+        <div class="group-dialog-actions">
+          <button type="button" :disabled="busy" @click="closeGroupManager">关闭</button>
+          <button ref="newGroupButton" type="button" class="primary" :disabled="busy" @click="editGroup({ kind: 'create' })">新增分组</button>
+        </div>
+      </template>
+      <form v-else @submit.prevent="submitGroupEdit">
+        <p v-if="groupEdit.kind === 'delete'">确定删除「{{ groupEdit.group.group_name }}」及其中 {{ groupEdit.group.position.length }} 条自选？此操作无法撤销。</p>
+        <label v-else>分组名称<input ref="groupNameInput" v-model="groupName" required maxlength="30" autocomplete="off" :readonly="busy"></label>
+        <p v-if="groupError" class="delete-group" role="alert">{{ groupError }}</p>
+        <div class="group-dialog-actions">
+          <button ref="cancelGroupEditButton" type="button" :disabled="busy" @click="cancelGroupEdit">取消</button>
+          <button v-if="groupEdit.kind === 'delete'" class="delete-group" :disabled="busy">确认删除</button>
+          <button v-else class="primary" :disabled="busy">保存</button>
+        </div>
+      </form>
+    </dialog>
     <main ref="content" class="content">
       <UpdatePanel :visible="panel === 'settings'" :show-notice="panel !== 'startup'" @open-settings="openSettings" />
       <p v-if="status" class="notice" role="status">{{ status }}</p>
@@ -721,8 +851,8 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
           <p v-if="quoteStatus" class="notice" role="status">{{ quoteStatus }}</p>
           <div v-if="!rows.length" class="surface empty panel-enter">
             <PhChartLineUp :size="36" weight="duotone" aria-hidden="true" />
-            <strong>暂无自选股票</strong>
-            <p>搜索名称或代码，添加后在这里查看行情。</p>
+            <strong>{{ group ? '暂无自选股票' : '暂无分组' }}</strong>
+            <p>{{ group ? '搜索名称或代码，添加后在这里查看行情。' : '可在「管理分组」中创建分组。' }}</p>
             <button v-if="group && !searchVisible" type="button" class="empty-action" @click="toggleSearch">添加自选</button>
           </div>
           <div v-else class="surface quote-table">
@@ -856,7 +986,6 @@ ul { margin: 0; padding: 0; list-style: none; }
   -webkit-backdrop-filter: blur(14px);
 }
 .brand-logo { display: block; width: 26px; height: 26px; flex: none; }
-.compact .brand-logo { width: 20px; height: 20px; }
 .mode {
   color: var(--accent-deep);
   font-size: 10px;
@@ -882,11 +1011,34 @@ ul { margin: 0; padding: 0; list-style: none; }
 .icon-button:enabled:hover, .icon-button[aria-expanded=true] { color: var(--accent); background: var(--accent-soft); }
 .content { display: flex; flex: 1; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; overflow: auto; }
 .content > .notice { margin: 8px 10px 0; }
-.group-tabs { position: relative; display: flex; flex: none; min-width: 0; overflow-x: auto; border-bottom: 1px solid var(--accent-soft); scrollbar-width: thin; }
+.group-bar { display: flex; flex: none; align-items: center; border-bottom: 1px solid var(--accent-soft); }
+.group-tabs { position: relative; display: flex; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
 .group-tabs button { flex: none; border: 0; padding: 7px 10px; background: transparent; color: var(--muted); white-space: nowrap; }
 .group-tabs button.active { color: var(--accent); font-weight: 700; }
 .compact .group-tabs button { padding: 4px 8px; color: rgb(255 255 255 / 65%); font-size: 11px; }
 .compact .group-tabs button.active { color: #fff; }
+.group-bar .manage-groups { flex: none; margin-inline: 2px; }
+.compact .group-bar .manage-groups { height: 24px; color: var(--compact-text); }
+.group-dialog {
+  width: min(340px, calc(100% - 16px));
+  max-height: calc(100% - 16px);
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface-solid);
+  color: var(--ink);
+  -webkit-text-fill-color: currentColor;
+}
+.group-dialog::backdrop { background: rgb(0 0 0 / 42%); }
+.group-dialog[open] { display: flex; flex-direction: column; }
+.group-dialog form, .group-dialog label, .managed-groups { display: grid; gap: 6px; }
+.group-dialog form, .managed-groups { margin-top: 8px; }
+.managed-groups { min-height: 0; overflow: auto; }
+.managed-groups li { display: flex; align-items: center; gap: 4px; }
+.managed-groups li > span { flex: 1; overflow-wrap: anywhere; }
+.managed-groups button { padding: 4px 6px; font-size: 12px; }
+.group-dialog-actions { display: flex; flex: none; justify-content: flex-end; gap: 6px; margin-top: 10px; }
+.group-dialog .delete-group { color: #a62732; }
 .watchlist { flex: 1; min-width: 0; min-height: 0; overflow: auto; }
 .watchlist-body { display: flow-root; }
 .layout-button {
@@ -1083,7 +1235,6 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .shell.compact[data-market] {
   background: rgb(0 0 0 / var(--market-background-opacity));
-  text-shadow: 0 1px 1px color-mix(in srgb, rgb(0 0 0 / 62%) var(--market-text-opacity), transparent);
 }
 .compact .toolbar {
   flex: 0 0 34px;
@@ -1116,7 +1267,6 @@ ul { margin: 0; padding: 0; list-style: none; }
   font-size: 17px;
   color: #f2f3f5;
 }
-.compact .icon-button svg { filter: drop-shadow(0 1px 1px rgb(0 0 0 / 80%)); }
 .compact .icon-button:enabled:hover,
 .compact .icon-button[aria-pressed=true],
 .compact .icon-button[aria-expanded=true] { color: #fff; background: rgb(255 255 255 / 14%); }
@@ -1134,7 +1284,6 @@ ul { margin: 0; padding: 0; list-style: none; }
   background: #25282d;
   color: #f2f3f5;
   box-shadow: 0 6px 18px rgb(0 0 0 / 30%);
-  text-shadow: none;
   line-height: 1.4;
 }
 .toolbar-menu button {
@@ -1194,7 +1343,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .compact .quote-row:hover { background: rgb(255 255 255 / 8%); }
 .compact .quote-row:focus-within { background: rgb(255 255 255 / 10%); box-shadow: none; }
-.compact .stock { padding: 0; color: var(--compact-text); text-shadow: inherit; }
+.compact .stock { padding: 0; color: var(--compact-text); }
 .compact .stock-name { font-size: 14px; font-weight: 500; }
 .compact .quote-values { grid-template-columns: 54px 45px; gap: 3px; }
 .compact .quote-price, .compact .quote-change {
@@ -1206,13 +1355,12 @@ ul { margin: 0; padding: 0; list-style: none; }
   font-weight: 650;
   letter-spacing: -0.02em;
   color: inherit;
-  text-shadow: inherit;
 }
 .compact .quote-price { grid-area: 1 / 1; }
-.compact .empty { min-height: 150px; padding: 20px 8px; text-shadow: inherit; }
+.compact .empty { min-height: 150px; padding: 20px 8px; }
 .compact .empty > svg, .compact .empty > p { display: none; }
 .compact .empty strong { color: inherit; font-size: 12px; }
-.compact .empty-action { color: inherit; background: rgb(255 255 255 / 10%); text-shadow: inherit; }
+.compact .empty-action { color: inherit; background: rgb(255 255 255 / 10%); }
 .compact .search-results { position: sticky; top: 0; z-index: 1; }
 .compact .search-results .results {
   position: absolute;
@@ -1225,12 +1373,10 @@ ul { margin: 0; padding: 0; list-style: none; }
   background: #25282d;
   color: #f2f3f5;
   box-shadow: 0 6px 18px rgb(0 0 0 / 30%);
-  text-shadow: none;
 }
 .compact .result-name small, .compact .results button { color: inherit; }
 .compact .results button {
   background: transparent;
-  text-shadow: inherit;
 }
 .compact .results button:enabled:hover {
   background: rgb(255 255 255 / 15%);
