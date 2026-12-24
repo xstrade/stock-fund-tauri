@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import type { PhysicalPosition } from '@tauri-apps/api/window'
 import {
   PhArrowLineUp, PhChartLineUp, PhDotsSix, PhGearSix,
   PhKeyReturn, PhListBullets, PhMagnifyingGlass, PhPushPin, PhTrash, PhX,
 } from '@phosphor-icons/vue'
-import { desktopCommand, fitWindowHeight, isTauri, listenTray, listenWindowMoved, setWindowLayout, windowAction } from './desktop'
+import { desktopCommand, fitWindowHeight, isTauri, listenTray, listenWindowMoved, resizeWatchlistFromEdge, setWindowLayout, windowAction } from './desktop'
+import type { FittedWindow, WindowSize } from './desktop'
+import GroupTabs from './GroupTabs.vue'
 import { normalizeShortcut, shortcutFromEvent } from './shortcuts'
 import { useTrayIcon } from './trayIcon'
 import WatchlistSparkline from './WatchlistSparkline.vue'
@@ -86,7 +90,6 @@ const marketAppearance = computed(() => panel.value === 'list' ? {
 } : undefined)
 const shell = ref<HTMLElement | null>(null)
 const toolbar = ref<HTMLElement | null>(null)
-const groupTabs = ref<HTMLElement | null>(null)
 const groupDialog = ref<HTMLDialogElement | null>(null)
 const groupManagerOpen = ref(false)
 const groupEdit = ref<GroupEdit | null>(null)
@@ -115,35 +118,163 @@ let pendingResize = Promise.resolve()
 let resizeQueued = false
 let appliedCompact: boolean | undefined
 let fittedList = false
+let fittedSize: FittedWindow | undefined
+let fitting = false
+let nativeResizeTimer: ReturnType<typeof setTimeout> | undefined
+const windowSizeKey = 'watchlist-window-size'
+
+function readWindowSize() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(windowSizeKey) ?? '{}')
+    const size = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+    return { normalWidth: size(saved?.normalWidth), compactWidth: size(saved?.compactWidth), maxHeight: size(saved?.maxHeight) }
+  } catch {
+    return {}
+  }
+}
+
+const windowSize = readWindowSize()
+
+function rememberWindowSize(start: WindowSize, size: WindowSize, compact: boolean, edge?: WindowEdge) {
+  const { scale } = size
+  if (!alive || !listVisible.value || compact !== compactList.value || scale !== start.scale) return
+  const widthChanged = edge !== 'bottom' && Math.abs(start.width - size.width) > 1
+  const heightChanged = (edge === undefined || edge === 'bottom') && Math.abs(start.height - size.height) > 1
+  if (!widthChanged && !heightChanged) return
+  if (widthChanged) windowSize[compact ? 'compactWidth' : 'normalWidth'] = Math.round(size.width / scale)
+  if (heightChanged) windowSize.maxHeight = Math.round(size.height / scale)
+  localStorage.setItem(windowSizeKey, JSON.stringify(windowSize))
+}
+
+function watchNativeResize(size: { width: number; height: number }) {
+  if (!fittedSize || !listVisible.value || fitting || edgeDrag) return
+  const start = fittedSize
+  if (!nativeResizeTimer && Math.abs(start.width - size.width) <= 1 && Math.abs(start.height - size.height) <= 1) return
+  const compact = compactList.value
+  clearTimeout(nativeResizeTimer)
+  const timer = setTimeout(async () => {
+    try {
+      const window = getCurrentWindow()
+      const [size, scale] = await Promise.all([window.innerSize(), window.scaleFactor()])
+      if (nativeResizeTimer === timer) rememberWindowSize(start, { ...size, scale }, compact)
+    } catch (error) {
+      console.warn('无法保存行情窗口尺寸', error)
+    } finally {
+      if (nativeResizeTimer === timer) {
+        nativeResizeTimer = undefined
+        queueWindowResize()
+      }
+    }
+  }, 240)
+  nativeResizeTimer = timer
+}
+
+type WindowEdge = 'left' | 'right' | 'bottom'
+type EdgeDrag = {
+  pointerId: number
+  edge: WindowEdge
+  origin: number
+  start: FittedWindow
+  compact: boolean
+  position?: Promise<PhysicalPosition | undefined>
+  delta: number
+  appliedDelta: number
+  size?: WindowSize
+  pending?: Promise<void>
+  ending?: boolean
+}
+let edgeDrag: EdgeDrag | undefined
+let unlistenResized: (() => void) | undefined
+
+function startEdgeDrag(event: PointerEvent, edge: WindowEdge) {
+  if (event.button !== 0 || !fittedSize || fitting || edgeDrag || nativeResizeTimer) return
+  const handle = event.currentTarget as HTMLElement
+  handle.setPointerCapture(event.pointerId)
+  edgeDrag = {
+    pointerId: event.pointerId, edge, start: fittedSize, compact: compactList.value,
+    origin: edge === 'bottom' ? event.screenY : event.screenX,
+    position: edge === 'left' ? getCurrentWindow().outerPosition().catch(() => undefined) : undefined,
+    delta: 0, appliedDelta: 0,
+  }
+}
+
+function moveEdgeDrag(event: PointerEvent) {
+  const drag = edgeDrag
+  if (!drag || drag.ending || drag.pointerId !== event.pointerId) return
+  drag.delta = (drag.edge === 'bottom' ? event.screenY : event.screenX) - drag.origin
+  drag.pending ??= applyEdgeDrag(drag).catch(error => console.warn('无法拖动行情窗口边缘', error))
+    .finally(() => { drag.pending = undefined })
+}
+
+async function applyEdgeDrag(drag: EdgeDrag) {
+  const position = await drag.position
+  while (drag.appliedDelta !== drag.delta) {
+    const delta = drag.delta
+    drag.size = await resizeWatchlistFromEdge(drag.edge, drag.start, delta, position)
+    drag.appliedDelta = delta
+  }
+}
+
+async function finishEdgeDrag(event: PointerEvent) {
+  const drag = edgeDrag
+  if (!drag || drag.ending || drag.pointerId !== event.pointerId) return
+  if (event.type === 'pointerup') moveEdgeDrag(event)
+  drag.ending = true
+  try {
+    await drag.pending
+    if (drag.size) rememberWindowSize(drag.start, drag.size, drag.compact, drag.edge)
+  } catch (error) {
+    console.warn('无法保存行情窗口尺寸', error)
+  } finally {
+    edgeDrag = undefined
+    queueWindowResize()
+  }
+}
 
 function queueWindowResize() {
-  if (!isTauri() || resizeQueued) return
+  if (!isTauri() || resizeQueued || edgeDrag || (nativeResizeTimer && listVisible.value)) return
   resizeQueued = true
   pendingResize = pendingResize.then(async () => {
     resizeQueued = false
-    if (!alive) return
+    if (!alive || edgeDrag || (nativeResizeTimer && listVisible.value)) return
     const compact = compactList.value
     const list = watchlist.value
     const layoutChanged = appliedCompact !== compact
     if (!list && !fittedList && !layoutChanged) return
-    if (layoutChanged) {
-      appliedCompact = undefined
-      await setWindowLayout(compact)
-    }
-    if (!alive || compact !== compactList.value || list !== watchlist.value) return
-    const body = watchlistBody.value
-    let listHeight: number | undefined
-    if (list && body && content.value && shell.value) {
-      const bottomPadding = parseFloat(getComputedStyle(shell.value).paddingBottom)
-      listHeight = content.value.offsetTop + list.offsetTop + body.scrollHeight + bottomPadding
-      if (toolbar.value && toolbarMenu.value) {
-        listHeight = Math.max(listHeight, toolbar.value.offsetHeight + toolbarMenu.value.offsetHeight)
+    fitting = true
+    try {
+      if (layoutChanged) {
+        appliedCompact = undefined
+        await setWindowLayout(compact)
       }
-      if (groupManagerOpen.value) listHeight = Math.max(listHeight, 260)
+      if (!alive || compact !== compactList.value || list !== watchlist.value) return
+      const body = watchlistBody.value
+      let listHeight: number | undefined
+      let minimumFit = 0
+      if (list && body && content.value && shell.value) {
+        const bottomPadding = parseFloat(getComputedStyle(shell.value).paddingBottom)
+        const chromeHeight = content.value.offsetTop + list.offsetTop + bottomPadding
+        listHeight = chromeHeight + body.scrollHeight
+        const empty = body.querySelector<HTMLElement>('.empty')
+        if (empty) {
+          const style = getComputedStyle(empty)
+          minimumFit = chromeHeight + empty.offsetHeight + parseFloat(style.marginTop) + parseFloat(style.marginBottom)
+        }
+        if (toolbar.value && toolbarMenu.value) {
+          listHeight = Math.max(listHeight, toolbar.value.offsetHeight + toolbarMenu.value.offsetHeight)
+        }
+        if (groupManagerOpen.value) minimumFit = Math.max(minimumFit, 260)
+        listHeight = Math.max(listHeight, minimumFit)
+      }
+      fittedSize = await fitWindowHeight(compact, listHeight, list ? {
+        width: compact ? windowSize.compactWidth : windowSize.normalWidth,
+        maxHeight: windowSize.maxHeight,
+      } : {}, minimumFit, layoutChanged)
+      appliedCompact = compact
+      fittedList = Boolean(list)
+    } finally {
+      fitting = false
     }
-    await fitWindowHeight(compact, listHeight, layoutChanged)
-    appliedCompact = compact
-    fittedList = Boolean(list)
   }).catch(error => console.warn('无法调整行情窗口高度', error))
 }
 
@@ -158,18 +289,6 @@ watch([compactList, toolbar, toolbarMenu, watchlist, watchlistBody, watchlistRes
 }, { flush: 'post' })
 
 watch(groupManagerOpen, queueWindowResize, { flush: 'post' })
-
-watch([groupId, listVisible, () => group.value?.group_name], async () => {
-  await nextTick()
-  const tabs = groupTabs.value
-  const active = tabs?.querySelector<HTMLElement>('.active')
-  if (tabs && active) {
-    if (active.offsetLeft < tabs.scrollLeft) tabs.scrollLeft = active.offsetLeft
-    else if (active.offsetLeft + active.offsetWidth > tabs.scrollLeft + tabs.clientWidth) {
-      tabs.scrollLeft = active.offsetLeft + active.offsetWidth - tabs.clientWidth
-    }
-  }
-}, { flush: 'post' })
 
 watch([lastGroupKey, groupId], ([key, id]) => {
   if (key && id != null) localStorage.setItem(key, String(id))
@@ -671,6 +790,10 @@ onMounted(async () => {
       if (alive) unlistenMoved = cleanup
       else cleanup()
     }),
+    isTauri() && getCurrentWindow().onResized(({ payload }) => watchNativeResize(payload)).then(cleanup => {
+      if (alive) unlistenResized = cleanup
+      else cleanup()
+    }),
     desktopCommand('set_shortcut', { shortcut: activeShortcuts.value.shortcut || null }).catch(report),
     demo ? refresh().catch(report) : run(restoreSession),
   ])
@@ -683,6 +806,8 @@ onUnmounted(() => {
   alive = false
   unlisten?.()
   unlistenMoved?.()
+  unlistenResized?.()
+  clearTimeout(nativeResizeTimer)
   window.removeEventListener('focus', refreshOnFocus)
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('pointerdown', dismissToolbarMenuOutside)
@@ -738,9 +863,7 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
     </header>
 
     <div v-if="listVisible" class="group-bar">
-      <nav ref="groupTabs" class="group-tabs" aria-label="分组">
-        <button v-for="item in groups" :key="item.group_id" type="button" :class="{ active: item.group_id === groupId }" :aria-current="item.group_id === groupId ? 'page' : undefined" :disabled="busy" @click="groupId = item.group_id">{{ item.group_name }}</button>
-      </nav>
+      <GroupTabs :groups="groups" :selected="groupId" :busy="busy" :compact="compactList" @select="groupId = $event" />
       <button type="button" class="icon-button manage-groups" aria-label="管理分组" aria-haspopup="dialog" title="管理分组" :disabled="busy" @click="openGroupManager">
         <PhListBullets aria-hidden="true" />
       </button>
@@ -859,7 +982,7 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
             <ul class="quotes">
               <li v-for="(row, index) in rows" :key="symbolKey(row)" class="quote-row">
                 <button class="stock" @click="selectedKey = symbolKey(row)">
-                  <span class="stock-name" :title="compactList ? row.info_name : undefined">{{ row.info_name }}</span>
+                  <span class="stock-name" :title="row.info_name">{{ row.info_name }}</span>
                   <small v-if="!compactList">{{ row.info_code }}</small>
                 </button>
                 <WatchlistSparkline v-if="!compactList" :row="row" :user="user" :group-id="groupId" />
@@ -877,6 +1000,11 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
         </div>
       </section>
     </main>
+    <template v-if="listVisible && isTauri()">
+      <div v-for="edge in (['left', 'right', 'bottom'] as const)" :key="edge" :class="['resize-edge', `resize-${edge}`]"
+        aria-hidden="true" @pointerdown.prevent="startEdgeDrag($event, edge)" @pointermove="moveEdgeDrag"
+        @pointerup="finishEdgeDrag" @pointercancel="finishEdgeDrag" @lostpointercapture="finishEdgeDrag"></div>
+    </template>
   </div>
 </template>
 
@@ -1012,11 +1140,11 @@ ul { margin: 0; padding: 0; list-style: none; }
 .content { display: flex; flex: 1; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; overflow: auto; }
 .content > .notice { margin: 8px 10px 0; }
 .group-bar { display: flex; flex: none; align-items: center; border-bottom: 1px solid var(--accent-soft); }
-.group-tabs { position: relative; display: flex; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
-.group-tabs button { flex: none; border: 0; padding: 7px 10px; background: transparent; color: var(--muted); white-space: nowrap; }
-.group-tabs button.active { color: var(--accent); font-weight: 700; }
-.compact .group-tabs button { padding: 4px 8px; color: rgb(255 255 255 / 65%); font-size: 11px; }
-.compact .group-tabs button.active { color: #fff; }
+.resize-edge { position: absolute; z-index: 2; touch-action: none; }
+.resize-left, .resize-right { inset-block: 0 5px; width: 4px; cursor: ew-resize; }
+.resize-left { left: 0; }
+.resize-right { right: 0; }
+.resize-bottom { inset: auto 0 0; height: 5px; cursor: ns-resize; }
 .group-bar .manage-groups { flex: none; margin-inline: 2px; }
 .compact .group-bar .manage-groups { height: 24px; color: var(--compact-text); }
 .group-dialog {

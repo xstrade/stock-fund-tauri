@@ -119,6 +119,38 @@ test('普通和精简列表可管理分组，取消删除保留自选', async ({
   await expect(tabs.getByRole('button', { name: '基金', exact: true })).toHaveCount(0)
 })
 
+test('分组滚动条溢出时悬停显示，拖动后不改变分组栏高度', async ({ page }) => {
+  const strip = page.locator('.group-strip')
+  const tabs = page.getByRole('navigation', { name: '分组' })
+  const bar = page.getByRole('slider', { name: '横向滚动分组' })
+  await expect(bar).toHaveCount(0)
+  await page.evaluate(async () => {
+    const marketModulePath: string = '/src/market.ts'
+    const { loadGroups, saveDemoGroups } = await import(marketModulePath)
+    const groups = await loadGroups()
+    saveDemoGroups([...groups, ...Array.from({ length: 6 }, (_, index) => ({
+      ...groups[1], group_id: 10 + index, group_name: `长名称测试分组 ${index + 1}`, position: [],
+    }))])
+  })
+  await page.reload()
+  const initialHeight = await tabs.evaluate(element => element.clientHeight)
+  await expect(bar).toHaveCSS('opacity', '0')
+  await strip.hover()
+  await expect(bar).toHaveCSS('opacity', '1')
+  const bounds = (await bar.boundingBox())!
+  await page.mouse.move(bounds.x + 12, bounds.y + 4)
+  await page.mouse.down()
+  await page.mouse.move(bounds.x + bounds.width - 12, bounds.y + 4, { steps: 5 })
+  await page.mouse.move(bounds.x + bounds.width - 12, bounds.y + 18)
+  await expect(bar).toHaveCSS('opacity', '1')
+  await page.mouse.up()
+  await expect(bar).toHaveCSS('opacity', '0')
+  await expect.poll(() => tabs.evaluate(element => element.scrollLeft)).toBeGreaterThan(100)
+  expect(await tabs.evaluate(element => element.clientHeight)).toBe(initialHeight)
+  await tabs.getByRole('button', { name: '长名称测试分组 6', exact: true }).click()
+  await expect(tabs.getByRole('button', { name: '长名称测试分组 6', exact: true })).toHaveAttribute('aria-current', 'page')
+})
+
 test('打开图表、切换周期并返回自选', async ({ page }) => {
   await expect(page.locator('.sparkline polyline').first()).toBeVisible()
   await page.getByRole('button', { name: /示例沪市/ }).click()
@@ -609,7 +641,11 @@ test('自选窗口随分组和屏幕调整高度，列表左右各留 4px', asyn
   })
   await mockDesktop(page, `
     if (command === 'resize_test_monitor') monitorHeight = args.height
-    if (command === 'plugin:window|set_size') document.body.dataset.windowHeight = inner.height / 2
+    if (command === 'resize_test_native') inner = { ...inner, width: args.width * 2 }
+    if (command === 'plugin:window|set_size') {
+      document.body.dataset.windowHeight = inner.height / 2
+      document.body.dataset.windowWidth = inner.width / 2
+    }
   `)
   const height = () => page.locator('body').getAttribute('data-window-height')
   await expect.poll(async () => Number(await height())).toBeGreaterThan(100)
@@ -621,8 +657,31 @@ test('自选窗口随分组和屏幕调整高度，列表左右各留 4px', asyn
   const group = page.getByRole('navigation', { name: '分组' })
   await group.getByRole('button', { name: '基金', exact: true }).click()
   await expect.poll(height).toBe('326')
+  const resize = async (edge: 'right' | 'bottom', dx: number, dy: number) => {
+    const handle = (await page.locator(`.resize-${edge}`).boundingBox())!
+    const x = handle.x + handle.width / 2
+    const y = handle.y + handle.height / 2
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(x + dx, y + dy)
+    await page.mouse.up()
+  }
+  const savedSize = () => page.evaluate(() => JSON.parse(localStorage.getItem('watchlist-window-size') ?? '{}'))
+  await resize('right', -28, 0)
+  await expect.poll(savedSize).toEqual({ normalWidth: 362 })
+  await resize('bottom', 0, -76)
+  await expect.poll(savedSize).toEqual({ normalWidth: 362, maxHeight: 250 })
+  await group.getByRole('button', { name: '我的自选', exact: true }).click()
+  await expect.poll(async () => Number(await height())).toBeLessThan(180)
+  await expect(page.locator('body')).toHaveAttribute('data-window-width', '362')
+  await group.getByRole('button', { name: '基金', exact: true }).click()
+  await expect.poll(height).toBe('250')
+  await page.reload()
+  await expect.poll(height).toBe('250')
+  await expect(page.locator('body')).toHaveAttribute('data-window-width', '362')
   await page.getByRole('button', { name: '精简模式' }).click()
-  await expect.poll(height).toBe('350')
+  await expect(page.locator('body')).toHaveAttribute('data-window-width', '230')
+  await expect.poll(height).toBe('250')
   await expect(page.locator('.shell')).toHaveCSS('padding-left', '4px')
   await expect(page.locator('.shell')).toHaveCSS('padding-right', '4px')
   await page.evaluate(async () => {
@@ -630,16 +689,27 @@ test('自选窗口随分组和屏幕调整高度，列表左右各留 4px', asyn
     const eventPath: string = '/node_modules/@tauri-apps/api/event.js'
     const { invoke } = await import(corePath)
     const { emit, TauriEvent } = await import(eventPath)
-    await invoke('resize_test_monitor', { height: 800 })
+    await invoke('resize_test_monitor', { height: 450 })
     await emit(TauriEvent.WINDOW_MOVED, { x: 200, y: 0 })
   })
-  await expect.poll(height).toBe('280')
-  await page.setViewportSize({ width: 230, height: 280 })
+  await expect.poll(height).toBe('225')
+  await expect.poll(savedSize).toEqual({ normalWidth: 362, maxHeight: 250 })
+  await page.setViewportSize({ width: 230, height: 225 })
   await expect.poll(() => page.locator('.watchlist').evaluate(list => list.scrollHeight > list.clientHeight)).toBe(true)
   await group.getByRole('button', { name: '我的自选', exact: true }).click()
   await expect.poll(height).toBe('86')
   await page.getByRole('button', { name: '管理分组' }).click()
-  await expect.poll(height).toBe('260')
+  await expect.poll(height).toBe('225')
   await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click()
   await expect.poll(height).toBe('86')
+
+  await page.evaluate(async () => {
+    const corePath: string = '/node_modules/@tauri-apps/api/core.js'
+    const eventPath: string = '/node_modules/@tauri-apps/api/event.js'
+    const { invoke } = await import(corePath)
+    const { emit, TauriEvent } = await import(eventPath)
+    await invoke('resize_test_native', { width: 310 })
+    await emit(TauriEvent.WINDOW_RESIZED, { width: 620, height: 172 })
+  })
+  await expect.poll(savedSize).toEqual({ normalWidth: 362, compactWidth: 310, maxHeight: 250 })
 })
